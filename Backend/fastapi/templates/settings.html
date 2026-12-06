@@ -1062,6 +1062,21 @@ document.addEventListener('DOMContentLoaded', sessLoadStatus);
     <h2><i class="fa-solid fa-bell"></i> Request Notifications</h2>
 
     <label class="toggle-wrap">
+        <input type="checkbox" class="toggle-input" id="stremio_request_button"
+            {% if settings.stremio_request_button %}checked{% endif %}>
+        <span class="toggle-track"></span>
+        <span class="toggle-label">
+            <strong>"Solicitar contenido" in Stremio</strong>
+            <span style="color:var(--text-sec);font-size:0.8rem;display:block">
+                Show the request button in Stremio when a title has no streams
+                yet. Turn it off to show nothing instead.
+            </span>
+        </span>
+    </label>
+
+    <hr class="divider">
+
+    <label class="toggle-wrap">
         <input type="checkbox" class="toggle-input" id="notify_new_requests"
             {% if settings.notify_new_requests %}checked{% endif %}
             onchange="toggleRequestNotifyFields()">
@@ -1979,6 +1994,7 @@ async function saveSettings() {
         announce_new_content:          document.getElementById('announce_new_content').checked,
         announcement_channel:          (function(){const el=document.getElementById('announcement_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         skip_channel:                  (function(){const el=document.getElementById('skip_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
+        stremio_request_button:        document.getElementById('stremio_request_button').checked,
         notify_new_requests:           document.getElementById('notify_new_requests').checked,
         request_notify_channel:        (function(){const el=document.getElementById('request_notify_channel');return el.dataset.id||extractChannelId(el.value.trim());})(),
         announcement_thread:          (document.getElementById('announcement_thread').value || '').trim(),

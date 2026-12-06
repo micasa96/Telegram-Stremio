@@ -2686,18 +2686,22 @@ async def get_streams(
         # HTML redirect page that fires the request POST and then refreshes to /requests.
         # Use the FULL Stremio id (imdb_id:season:episode) so the webhook payload
         # carries the exact season/episode the user selected.
-        _uid = id  # NOT imdb_id — that drops season/episode for series
-        _redirect_url = f"{SettingsManager.current().base_url}/stremio/{token}/request-stream/{str(_uid)}?from=stremio"
-        return {
-            "streams": [
-                {
-                    "name": "📢 Solicitar contenido",
-                    "title": "📩 No hay streams disponibles todavía. Hacé clic para solicitarlo — te avisamos cuando esté listo.",
-                    "url": _redirect_url,
-                    "behaviorHints": {"notWebReady": True},  # tells Stremio NOT to attempt media playback
-                }
-            ]
-        }
+        # Toggleable from Settings: with enough catalogs many owners prefer to
+        # show nothing instead of the request button.
+        if SettingsManager.current().stremio_request_button:
+            _uid = id  # NOT imdb_id — that drops season/episode for series
+            _redirect_url = f"{SettingsManager.current().base_url}/stremio/{token}/request-stream/{str(_uid)}?from=stremio"
+            return {
+                "streams": [
+                    {
+                        "name": "📢 Solicitar contenido",
+                        "title": "📩 No hay streams disponibles todavía. Hacé clic para solicitarlo — te avisamos cuando esté listo.",
+                        "url": _redirect_url,
+                        "behaviorHints": {"notWebReady": True},  # tells Stremio NOT to attempt media playback
+                    }
+                ]
+            }
+        return {"streams": []}
 
     ascending = config.get("quality_sort") == "asc"
     if is_combined:

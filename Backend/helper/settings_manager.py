@@ -74,6 +74,8 @@ _DEFAULTS: Dict[str, Any] = {
     #----- External request API (e.g. n8n webhook): POST a new request there
     "external_api_url": "",
     "external_api_token": "",
+    #----- "Solicitar contenido" stream shown by Stremio when a title has no files
+    "stremio_request_button": True,
 }
 
 
@@ -121,6 +123,10 @@ class Settings:
     @property
     def duplicate_protection(self) -> bool:
         return bool(self._d.get("duplicate_protection", False))
+
+    @property
+    def stremio_request_button(self) -> bool:
+        return bool(self._d.get("stremio_request_button", True))
 
     @property
     def hide_catalog(self) -> bool:
