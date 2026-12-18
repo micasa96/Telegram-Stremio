@@ -566,9 +566,6 @@
                                     <h5 class="ep-title">
                                         {%- if ep_title and ep_title|lower != 'episode ' ~ episode.episode_number -%}{{ ep_title }}{%- else -%}Episode {{ episode.episode_number }}{%- endif -%}
                                     </h5>
-                                    {% if episode.telegram %}
-                                    <button type="button" onclick="openMoveEpisode({{ season.season_number }}, {{ episode.episode_number }}, this)" class="icon-act shrink-0" title="Move episode to another series" aria-label="Move episode {{ episode.episode_number }}"><i class="fa-solid fa-right-left"></i></button>
-                                    {% endif %}
                                     {% if permissions is not defined or 'media.delete' in permissions %}
                                     <button type="button" onclick="deleteTVEpisode({{ season.season_number }}, {{ episode.episode_number }}, this)" class="icon-act danger shrink-0" title="Delete episode" aria-label="Delete episode {{ episode.episode_number }}"><i class="fa-solid fa-trash-can"></i></button>
                                     {% endif %}
@@ -642,15 +639,15 @@
         <div class="glass-card rounded-t-3xl sm:rounded-3xl w-full max-w-2xl flex flex-col overflow-hidden" style="max-height:92dvh">
             <div class="flex items-start justify-between gap-3 px-4 sm:px-6 py-4 border-b border-hairline bg-surface shrink-0">
                 <div class="min-w-0">
-                    <h2 class="text-base sm:text-xl font-semibold text-text"><i class="fa-solid fa-right-left"></i> Move episode</h2>
+                    <h2 class="text-base sm:text-xl font-semibold text-text"><i class="fa-solid fa-right-left"></i> Move file to another series</h2>
                     <p id="move-episode-info" class="text-xs text-text-secondary mt-1 break-all"></p>
                 </div>
                 <button type="button" class="icon-btn shrink-0" onclick="closeMoveEpisode()" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="px-4 sm:px-6 py-4 overflow-y-auto flex-1 min-h-0" style="overscroll-behavior:contain">
                 <p class="muted text-sm mb-3">
-                    The episode and all its Telegram files leave the current series and join the one you pick below.
-                    Nothing is deleted from Telegram.
+                    This file and its Telegram parts leave the current episode and join the series you pick below.
+                    Other files in the episode stay untouched, and nothing is deleted from Telegram.
                 </p>
                 <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
                     <input id="move-episode-query" type="text" class="field-input"
@@ -676,7 +673,7 @@
             </div>
             <div class="flex justify-end gap-2 px-4 sm:px-6 py-3 border-t border-hairline shrink-0" style="background:var(--card)">
                 <button type="button" class="btn-ui btn-ghost" onclick="closeMoveEpisode()">Cancel</button>
-                <button type="button" id="move-episode-confirm" class="btn-ui btn-primary" disabled onclick="confirmMoveEpisode()">Move episode</button>
+                <button type="button" id="move-episode-confirm" class="btn-ui btn-primary" disabled onclick="confirmMoveEpisode()">Move file</button>
             </div>
         </div>
     </div>
@@ -1244,13 +1241,13 @@
     }
 
     window.openMoveEpisode = function (season, episode, btn) {
+        if (!btn?.dataset?.id) return;  // only individual streams can be moved
         moveEpSeason = Number(season);
         moveEpEpisode = Number(episode);
-        moveEpQualityId = btn?.dataset?.id ? String(btn.dataset.id) : null;
+        moveEpQualityId = String(btn.dataset.id);
         const fileName = btn?.dataset?.name || '';
-        document.getElementById('move-episode-info').textContent = moveEpQualityId
-            ? `Moving this file out of S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}${fileName ? ' · ' + fileName : ''}`
-            : `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} · moving the whole episode out of this series`;
+        document.getElementById('move-episode-info').textContent =
+            `Moving this file out of S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}${fileName ? ' · ' + fileName : ''}`;
         document.getElementById('move-episode-query').value = '';
         document.getElementById('move-episode-season').value = season;
         document.getElementById('move-episode-episode').value = episode;
@@ -1326,7 +1323,7 @@
         if (!moveEpPicked) return;
         const seasonVal = document.getElementById('move-episode-season').value;
         const episodeVal = document.getElementById('move-episode-episode').value;
-        if (!confirm(`${moveEpQualityId ? 'Move this file' : `Move S${String(moveEpSeason).padStart(2, '0')}E${String(moveEpEpisode).padStart(2, '0')}`} to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
+        if (!confirm(`Move this file to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
 
         const btn = document.getElementById('move-episode-confirm');
         btn.disabled = true;
@@ -1347,30 +1344,16 @@
                 }),
             });
             const data = await res.json().catch(() => ({}));
-            if (!res.ok) throw new Error(data.detail || 'Could not move the episode.');
+            if (!res.ok) throw new Error(data.detail || 'Could not move the file.');
 
-            showSuccessMessage(data.message || 'Episode moved.');
+            showSuccessMessage(data.message || 'File moved.');
             closeMoveEpisode();
-            if (moveEpQualityId || Number(data.tmdb_id) === Number(tmdbId)) {
-                location.reload();
-                return;
-            }
-            const seasonBlock = document.querySelector(`[data-season-block][data-season="${moveEpSeason}"]`);
-            const epBlock = seasonBlock?.querySelector(`[data-episode-block][data-episode="${moveEpEpisode}"]`);
-            epBlock?.remove();
-            if (seasonBlock) {
-                if (typeof _updateSeasonCount === 'function' && _updateSeasonCount(seasonBlock) === 0) {
-                    seasonBlock.remove();
-                    if (typeof _checkContentEmpty === 'function') _checkContentEmpty('season-list', 'content-empty-state-tv');
-                } else if (typeof _refreshSeasonHeight === 'function') {
-                    _refreshSeasonHeight(seasonBlock);
-                }
-            }
+            location.reload();
         } catch (e) {
-            showErrorMessage(e.message || 'Could not move the episode.');
+            showErrorMessage(e.message || 'Could not move the file.');
             btn.disabled = false;
         }
-        btn.textContent = 'Move episode';
+        btn.textContent = 'Move file';
     };
 
     function showSuccessMessage(message) {

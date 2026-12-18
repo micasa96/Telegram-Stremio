@@ -1080,7 +1080,7 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
 }
 
 
-#----- Move a single TV episode (with its Telegram files) to another series
+#----- Move a single stream (file) of a TV episode to another series
 async def move_tv_episode_api(payload: dict) -> dict:
     from_tmdb_id = _require_tmdb_id(payload.get("from_tmdb_id"))
     from_db_index = int(payload.get("from_db_index") or 1)
@@ -1109,13 +1109,14 @@ async def move_tv_episode_api(payload: dict) -> dict:
     if not qualities:
         raise HTTPException(status_code=400, detail="That episode has no indexed files.")
 
-    #----- Optional: move ONE file (stream) of the episode and leave the rest
-    quality_id = str(payload.get("quality_id") or "").strip() or None
-    if quality_id:
-        selected = [q for q in qualities if str(q.get("id")) == quality_id]
-        if not selected:
-            raise HTTPException(status_code=404, detail="That file is not part of this episode.")
-        qualities = selected
+    #----- Only one file (stream) moves; the rest of the episode stays put
+    quality_id = str(payload.get("quality_id") or "").strip()
+    if not quality_id:
+        raise HTTPException(status_code=400, detail="quality_id is required: pick the file to move.")
+    selected = [q for q in qualities if str(q.get("id")) == quality_id]
+    if not selected:
+        raise HTTPException(status_code=404, detail="That file is not part of this episode.")
+    qualities = selected
 
     #----- Resolve the destination series (existing doc or a fresh TMDB/IMDb pick)
     base = None
@@ -1270,24 +1271,21 @@ async def move_tv_episode_api(payload: dict) -> dict:
             detail += " " + ", ".join(f"{s['quality']}: {s['reason']}" for s in skipped)
         raise HTTPException(status_code=422, detail=detail)
 
-    #----- Only once the destination holds the files, drop them from the source
-    if quality_id:
-        await db.remove_tv_quality_from_episode(
-            from_tmdb_id, from_db_index, from_season, from_episode, quality_id
-        )
-        # If that was the episode's last file, drop the now-empty episode too.
-        src_after = await db.get_document("tv", from_tmdb_id, from_db_index)
-        episode_empty = False
-        for season in (src_after or {}).get("seasons") or []:
-            if int(season.get("season_number") or 0) != from_season:
-                continue
-            for ep in season.get("episodes") or []:
-                if int(ep.get("episode_number") or 0) == from_episode:
-                    episode_empty = not (ep.get("telegram") or [])
-            break
-        if episode_empty:
-            await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
-    else:
+    #----- Only once the destination holds the file, drop it from the source
+    await db.remove_tv_quality_from_episode(
+        from_tmdb_id, from_db_index, from_season, from_episode, quality_id
+    )
+    # If that was the episode's last file, drop the now-empty episode too.
+    src_after = await db.get_document("tv", from_tmdb_id, from_db_index)
+    episode_empty = False
+    for season in (src_after or {}).get("seasons") or []:
+        if int(season.get("season_number") or 0) != from_season:
+            continue
+        for ep in season.get("episodes") or []:
+            if int(ep.get("episode_number") or 0) == from_episode:
+                episode_empty = not (ep.get("telegram") or [])
+        break
+    if episode_empty:
         await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
 
     #----- A series left with no episodes at all is removed (nothing to delete from
