@@ -1323,7 +1323,6 @@
         if (!moveEpPicked) return;
         const seasonVal = document.getElementById('move-episode-season').value;
         const episodeVal = document.getElementById('move-episode-episode').value;
-        if (!confirm(`Move this file to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
 
         const btn = document.getElementById('move-episode-confirm');
         btn.disabled = true;
