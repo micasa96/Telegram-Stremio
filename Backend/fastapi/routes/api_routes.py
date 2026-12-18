@@ -1080,6 +1080,229 @@ async def apply_media_rescan_api(request: Request, tmdb_id: str | int, db_index:
 }
 
 
+#----- Move a single TV episode (with its Telegram files) to another series
+async def move_tv_episode_api(payload: dict) -> dict:
+    from_tmdb_id = _require_tmdb_id(payload.get("from_tmdb_id"))
+    from_db_index = int(payload.get("from_db_index") or 1)
+    try:
+        from_season = int(payload.get("season"))
+        from_episode = int(payload.get("episode"))
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="season and episode are required.")
+
+    source = await db.get_document("tv", from_tmdb_id, from_db_index)
+    if not source:
+        raise HTTPException(status_code=404, detail="Source series not found.")
+
+    source_episode = None
+    for season in source.get("seasons") or []:
+        if int(season.get("season_number") or 0) != from_season:
+            continue
+        for ep in season.get("episodes") or []:
+            if int(ep.get("episode_number") or 0) == from_episode:
+                source_episode = ep
+                break
+        break
+    if not source_episode:
+        raise HTTPException(status_code=404, detail="Episode not found in that series.")
+    qualities = source_episode.get("telegram") or []
+    if not qualities:
+        raise HTTPException(status_code=400, detail="That episode has no indexed files.")
+
+    #----- Resolve the destination series (existing doc or a fresh TMDB/IMDb pick)
+    base = None
+    target_tmdb = payload.get("to_tmdb_id")
+    target_db_index = payload.get("to_db_index")
+    selected_id = str(payload.get("to_selected_id") or "").strip()
+    if target_tmdb and target_db_index:
+        target_doc = await db.get_document("tv", _require_tmdb_id(target_tmdb), int(target_db_index))
+        if target_doc:
+            base = _metadata_base(target_doc, from_doc=True)
+    if base is None and selected_id:
+        selection = await fetch_selected_tv_metadata(selected_id)
+        if not selection:
+            raise HTTPException(status_code=404, detail="Could not fetch metadata for the destination series.")
+        base = _metadata_base(selection, from_doc=True)
+    if base is None:
+        raise HTTPException(status_code=400, detail="Pick a destination series first.")
+
+    if not base.get("tmdb_id"):
+        base["tmdb_id"] = -(secrets.randbelow(2_000_000_000) + 1)
+    if not base.get("imdb_id"):
+        base["imdb_id"] = f"tg{abs(int(base['tmdb_id']))}"
+    _fill_placeholder_metadata(base)
+
+    try:
+        target_season = int(payload.get("season_override") if payload.get("season_override") not in (None, "") else from_season)
+        target_episode = int(payload.get("episode_override") if payload.get("episode_override") not in (None, "") else from_episode)
+    except (TypeError, ValueError):
+        raise HTTPException(status_code=400, detail="season_override and episode_override must be numbers.")
+
+    if int(base["tmdb_id"]) == from_tmdb_id and target_season == from_season and target_episode == from_episode:
+        raise HTTPException(status_code=400, detail="The destination is the same series, season and episode.")
+
+    #----- Refuse to overwrite a quality the destination already has (that would
+    #----- trigger the replace-mode deletion of its Telegram files).
+    existing_labels: set = set()
+    location = await db.find_media_doc("tv", int(base["tmdb_id"]))
+    if location:
+        tdoc = await db.get_document("tv", int(base["tmdb_id"]), int(location[1]))
+        for season in (tdoc or {}).get("seasons") or []:
+            if int(season.get("season_number") or 0) != target_season:
+                continue
+            for ep in season.get("episodes") or []:
+                if int(ep.get("episode_number") or 0) == target_episode:
+                    existing_labels = {str(q.get("quality") or "").strip().lower() for q in (ep.get("telegram") or [])}
+            break
+
+    tv_extra = {
+        "season_number": target_season,
+        "episode_number": target_episode,
+        "episode_title": str(source_episode.get("title") or source_episode.get("episode_title") or "").strip()
+                         or f"S{target_season:02d}E{target_episode:02d}",
+        "episode_backdrop": source_episode.get("episode_backdrop") or source_episode.get("thumbnail") or base.get("backdrop") or "",
+        "episode_overview": source_episode.get("overview") or source_episode.get("episode_overview") or "",
+        "episode_released": source_episode.get("released") or source_episode.get("episode_released") or "",
+    }
+
+    def _size_bytes(label: str) -> int:
+        m = re.search(r"(?i)([\d.]+)\s*(b|kb|mb|gb|tb)\b", label or "")
+        if not m:
+            return 0
+        try:
+            value = float(m.group(1))
+        except ValueError:
+            return 0
+        return int(value * {"b": 1, "kb": 1024, "mb": 1024 ** 2, "gb": 1024 ** 3, "tb": 1024 ** 4}[m.group(2).lower()])
+
+    moved = 0
+    skipped: list[dict] = []
+    for quality in qualities:
+        quality_label = str(quality.get("quality") or "HD").strip() or "HD"
+        if quality_label.lower() in existing_labels:
+            skipped.append({"quality": quality_label, "reason": "already_exists"})
+            continue
+
+        name = (quality.get("name") or "").strip() or f"{base['title']} S{target_season:02d}E{target_episode:02d}.mkv"
+        caption = quality.get("caption") or ""
+        size_label = quality.get("size") or ""
+        status: dict = {}
+        parts = quality.get("parts") or []
+
+        if parts:
+            group_key = (
+                quality.get("group_key")
+                or f"move:{parts[0].get('chat_id')}:{quality_label}:{secrets.token_hex(4)}"
+            )
+            ok_any = False
+            for part in parts:
+                info = dict(base)
+                info.update(tv_extra)
+                info.update({
+                    "media_type": "tv",
+                    "quality": quality_label,
+                    "encoded_string": None,
+                    "group_key": group_key,
+                    "part_number": part.get("part_number") or 1,
+                    "is_anime": bool(source.get("is_anime")),
+                })
+                inserted = await db.insert_media(
+                    info,
+                    channel=int(part.get("chat_id")),
+                    msg_id=int(part.get("msg_id")),
+                    size=size_label,
+                    raw_size=int(part.get("size_bytes") or 0),
+                    name=name,
+                    status=status,
+                    caption=caption,
+                )
+                ok_any = ok_any or bool(inserted)
+            if ok_any:
+                moved += 1
+            else:
+                skipped.append({"quality": quality_label, "reason": "insert_failed"})
+            continue
+
+        try:
+            decoded = await decode_string(quality.get("id"))
+        except Exception:
+            decoded = None
+        if not isinstance(decoded, dict) or not decoded.get("chat_id") or not decoded.get("msg_id"):
+            skipped.append({"quality": quality_label, "reason": "invalid_id"})
+            continue
+
+        info = dict(base)
+        info.update(tv_extra)
+        info.update({
+            "media_type": "tv",
+            "quality": quality_label,
+            "encoded_string": quality.get("id"),
+            "group_key": None,
+            "part_number": None,
+            "is_anime": bool(source.get("is_anime")),
+        })
+        inserted = await db.insert_media(
+            info,
+            channel=int(decoded["chat_id"]),
+            msg_id=int(decoded["msg_id"]),
+            size=size_label,
+            raw_size=_size_bytes(size_label),
+            name=name,
+            status=status,
+            caption=caption,
+        )
+        if inserted:
+            moved += 1
+        else:
+            skipped.append({"quality": quality_label, "reason": "insert_failed"})
+
+    if not moved:
+        detail = "Could not move any file to the destination series."
+        if skipped:
+            detail += " " + ", ".join(f"{s['quality']}: {s['reason']}" for s in skipped)
+        raise HTTPException(status_code=422, detail=detail)
+
+    #----- Only once the destination holds the files, drop the episode from the source
+    await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
+
+    #----- A series left with no episodes at all is removed (nothing to delete from
+    #----- Telegram: every remaining quality list is already empty).
+    remaining = await db.get_document("tv", from_tmdb_id, from_db_index)
+    still_has_episodes = any(
+        (season.get("episodes") or [])
+        for season in (remaining or {}).get("seasons") or []
+    )
+    source_removed = False
+    if remaining and not still_has_episodes:
+        source_removed = await db.delete_document("Series", from_tmdb_id, from_db_index)
+        try:
+            delete_announcement_async("tv", from_tmdb_id)
+        except Exception:
+            pass
+
+    result_tmdb_id = int(base["tmdb_id"])
+    location = await db.find_media_doc("tv", result_tmdb_id)
+    result_db_index = location[1] if location else db.current_db_index
+    if result_tmdb_id > 0:
+        try:
+            start_single_media_catalog_sync(db, tmdb_id=result_tmdb_id, media_type="tv")
+        except Exception:
+            pass
+
+    return {
+        "status": "success",
+        "message": f"Moved S{from_season:02d}E{from_episode:02d} to the destination series."
+                   + (" The source series had no episodes left and was removed." if source_removed else "")
+                   + (f" Skipped: {len(skipped)}." if skipped else ""),
+        "moved": moved,
+        "skipped": skipped,
+        "source_removed": source_removed,
+        "tmdb_id": result_tmdb_id,
+        "db_index": result_db_index,
+        "media_type": "tv",
+    }
+
+
 #----- Manual add: fetch full metadata for a selected TMDB/IMDB title to autofill the form
 async def resolve_manual_metadata_api(media_type: str, selected_id: str) -> dict:
     selected_id = str(selected_id or "").strip()

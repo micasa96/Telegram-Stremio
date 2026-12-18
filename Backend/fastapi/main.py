@@ -39,6 +39,7 @@ from Backend.fastapi.routes.api_routes import (
     export_config_api,
     import_config_api,
     delete_tv_episode_api,
+    move_tv_episode_api,
     delete_tv_quality_api,
     delete_tv_season_api,
     download_logs_api,
@@ -414,6 +415,10 @@ async def delete_tv_quality(tmdb_id: int, db_index: int, season: int, episode: i
 @app.delete("/api/media/delete-tv-episode")
 async def delete_tv_episode(tmdb_id: int, db_index: int, season: int, episode: int, _: bool = Depends(require_auth)):
     return await delete_tv_episode_api(tmdb_id, db_index, season, episode)
+
+@app.post("/api/media/move-tv-episode")
+async def move_tv_episode(payload: dict, _: bool = Depends(require_auth)):
+    return await move_tv_episode_api(payload)
 
 @app.delete("/api/media/delete-tv-season")
 async def delete_tv_season(tmdb_id: int, db_index: int, season: int, _: bool = Depends(require_auth)):

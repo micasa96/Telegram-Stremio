@@ -566,6 +566,9 @@
                                     <h5 class="ep-title">
                                         {%- if ep_title and ep_title|lower != 'episode ' ~ episode.episode_number -%}{{ ep_title }}{%- else -%}Episode {{ episode.episode_number }}{%- endif -%}
                                     </h5>
+                                    {% if episode.telegram %}
+                                    <button type="button" onclick="openMoveEpisode({{ season.season_number }}, {{ episode.episode_number }}, this)" class="icon-act shrink-0" title="Move episode to another series" aria-label="Move episode {{ episode.episode_number }}"><i class="fa-solid fa-right-left"></i></button>
+                                    {% endif %}
                                     {% if permissions is not defined or 'media.delete' in permissions %}
                                     <button type="button" onclick="deleteTVEpisode({{ season.season_number }}, {{ episode.episode_number }}, this)" class="icon-act danger shrink-0" title="Delete episode" aria-label="Delete episode {{ episode.episode_number }}"><i class="fa-solid fa-trash-can"></i></button>
                                     {% endif %}
@@ -630,6 +633,52 @@
         <div id="subtitle-empty" class="hidden text-center py-8"><p class="muted text-sm">No subtitles added yet.</p></div>
     </div>
     {% endif %}
+</div>
+
+<div id="move-episode-modal" class="fixed inset-0 z-[95] hidden" aria-modal="true" role="dialog">
+    <div class="absolute inset-0 bg-black/60 backdrop-blur-sm" onclick="closeMoveEpisode()"></div>
+    <div class="absolute inset-0 flex items-end sm:items-center justify-center p-0 sm:p-4">
+        <div class="glass-card rounded-t-3xl sm:rounded-3xl w-full max-w-2xl flex flex-col overflow-hidden" style="max-height:92dvh">
+            <div class="flex items-start justify-between gap-3 px-4 sm:px-6 py-4 border-b border-hairline bg-surface shrink-0">
+                <div class="min-w-0">
+                    <h2 class="text-base sm:text-xl font-semibold text-text"><i class="fa-solid fa-right-left"></i> Move episode</h2>
+                    <p id="move-episode-info" class="text-xs text-text-secondary mt-1 break-all"></p>
+                </div>
+                <button type="button" class="icon-btn shrink-0" onclick="closeMoveEpisode()" aria-label="Close"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="px-4 sm:px-6 py-4 overflow-y-auto flex-1 min-h-0" style="overscroll-behavior:contain">
+                <p class="muted text-sm mb-3">
+                    The episode and all its Telegram files leave the current series and join the one you pick below.
+                    Nothing is deleted from Telegram.
+                </p>
+                <div class="grid grid-cols-1 sm:grid-cols-[1fr_auto] gap-2">
+                    <input id="move-episode-query" type="text" class="field-input"
+                           placeholder="Destination series: title, IMDb or TMDB id"
+                           onkeydown="if(event.key==='Enter'){event.preventDefault();searchMoveTarget()}">
+                    <button type="button" class="btn-ui btn-primary" onclick="searchMoveTarget()">
+                        <i class="fa-solid fa-magnifying-glass"></i> Search
+                    </button>
+                </div>
+                <div class="grid grid-cols-2 gap-3 mt-3">
+                    <div>
+                        <label class="s-label" for="move-episode-season">Season in destination</label>
+                        <input id="move-episode-season" type="number" min="0" class="field-input">
+                    </div>
+                    <div>
+                        <label class="s-label" for="move-episode-episode">Episode in destination</label>
+                        <input id="move-episode-episode" type="number" min="0" class="field-input">
+                    </div>
+                </div>
+                <div id="move-episode-state" class="muted text-sm mt-3 hidden"></div>
+                <div id="move-episode-results" class="mt-3 space-y-2"></div>
+                <div id="move-episode-picked" class="hidden mt-4 rounded-2xl border border-hairline bg-surface p-3 text-sm"></div>
+            </div>
+            <div class="flex justify-end gap-2 px-4 sm:px-6 py-3 border-t border-hairline shrink-0" style="background:var(--card)">
+                <button type="button" class="btn-ui btn-ghost" onclick="closeMoveEpisode()">Cancel</button>
+                <button type="button" id="move-episode-confirm" class="btn-ui btn-primary" disabled onclick="confirmMoveEpisode()">Move episode</button>
+            </div>
+        </div>
+    </div>
 </div>
 
 <div id="speed-test-modal" class="fixed inset-0 z-50 hidden" aria-modal="true" role="dialog">
@@ -1172,6 +1221,151 @@
             showErrorMessage('Error deleting season. Please try again.');
         }
     }
+
+    /* ── Move an episode to another series ───────────────────────────── */
+    let moveEpSeason = null;
+    let moveEpEpisode = null;
+    let moveEpPicked = null;
+    let moveEpCandidates = [];
+
+    function setMoveEpState(message, visible) {
+        const el = document.getElementById('move-episode-state');
+        if (!el) return;
+        el.textContent = message || '';
+        el.classList.toggle('hidden', !visible);
+    }
+
+    function resetMoveEpPick() {
+        moveEpPicked = null;
+        document.getElementById('move-episode-picked').classList.add('hidden');
+        document.getElementById('move-episode-confirm').disabled = true;
+    }
+
+    window.openMoveEpisode = function (season, episode) {
+        moveEpSeason = Number(season);
+        moveEpEpisode = Number(episode);
+        document.getElementById('move-episode-info').textContent =
+            `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} · moving out of this series`;
+        document.getElementById('move-episode-query').value = '';
+        document.getElementById('move-episode-season').value = season;
+        document.getElementById('move-episode-episode').value = episode;
+        document.getElementById('move-episode-results').innerHTML = '';
+        setMoveEpState('', false);
+        resetMoveEpPick();
+        moveEpCandidates = [];
+        document.getElementById('move-episode-modal').classList.remove('hidden');
+        document.body.style.overflow = 'hidden';
+        document.getElementById('move-episode-query').focus();
+    };
+
+    window.closeMoveEpisode = function () {
+        document.getElementById('move-episode-modal').classList.add('hidden');
+        document.body.style.overflow = '';
+    };
+
+    window.searchMoveTarget = async function () {
+        const query = document.getElementById('move-episode-query').value.trim();
+        const resultsEl = document.getElementById('move-episode-results');
+        if (!query) { showErrorMessage('Type the destination series first.'); return; }
+        resetMoveEpPick();
+        resultsEl.innerHTML = '';
+        moveEpCandidates = [];
+        setMoveEpState('Searching…', true);
+        try {
+            const params = new URLSearchParams({ media_type: 'tv', query });
+            const res = await fetch(`/api/media/rescan/search?${params.toString()}`);
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) { setMoveEpState('', false); showErrorMessage(data.detail || 'Search failed.'); return; }
+            const results = data.results || [];
+            moveEpCandidates = results;
+            if (!results.length) { setMoveEpState('No matches found.', true); return; }
+            setMoveEpState(`Found ${results.length} match${results.length > 1 ? 'es' : ''}. Pick the destination.`, true);
+            resultsEl.innerHTML = results.map((item, index) => `
+                <button type="button" class="match-card text-left w-full" data-index="${index}">
+                    <div class="flex items-start gap-3">
+                        <img src="${item.poster || '/static/placeholder.svg'}" alt="" class="match-thumb" onerror="this.src='/static/placeholder.svg'">
+                        <div class="min-w-0 flex-1">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <h4 class="text-text font-semibold text-base">${escapeHtml(item.title || 'Unknown title')}</h4>
+                                <span class="pill">${escapeHtml(String(item.year || '—'))}</span>
+                            </div>
+                            <p class="muted text-xs mt-2 break-all">IMDb: ${escapeHtml(item.imdb_id || 'N/A')} · TMDb: ${escapeHtml(String(item.tmdb_id || 'N/A'))}</p>
+                        </div>
+                    </div>
+                </button>
+            `).join('');
+            resultsEl.querySelectorAll('.match-card').forEach((card) => {
+                card.addEventListener('click', () => pickMoveTarget(Number(card.dataset.index)));
+            });
+        } catch (e) {
+            setMoveEpState('', false);
+            showErrorMessage('Search failed. Please try again.');
+        }
+    };
+
+    function pickMoveTarget(index) {
+        const item = moveEpCandidates[index];
+        if (!item) return;
+        const selectedId = item.tmdb_id || item.imdb_id;
+        if (!selectedId) { showErrorMessage('That match has no IMDb/TMDb id.'); return; }
+        moveEpPicked = { selected_id: String(selectedId), title: item.title || 'Unknown' };
+        const picked = document.getElementById('move-episode-picked');
+        picked.innerHTML = `<b>Destination:</b> ${escapeHtml(item.title || 'Unknown')}`
+            + (item.year ? ` · ${escapeHtml(String(item.year))}` : '')
+            + `<br><span class="muted text-xs">IMDb: ${escapeHtml(item.imdb_id || 'N/A')} · TMDb: ${escapeHtml(String(item.tmdb_id || 'N/A'))}</span>`;
+        picked.classList.remove('hidden');
+        document.getElementById('move-episode-confirm').disabled = false;
+    }
+
+    window.confirmMoveEpisode = async function () {
+        if (!moveEpPicked) return;
+        const seasonVal = document.getElementById('move-episode-season').value;
+        const episodeVal = document.getElementById('move-episode-episode').value;
+        if (!confirm(`Move S${String(moveEpSeason).padStart(2, '0')}E${String(moveEpEpisode).padStart(2, '0')} to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
+
+        const btn = document.getElementById('move-episode-confirm');
+        btn.disabled = true;
+        btn.textContent = 'Moving…';
+        try {
+            const res = await fetch('/api/media/move-tv-episode', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                    from_tmdb_id: tmdbId,
+                    from_db_index: dbIndex,
+                    season: moveEpSeason,
+                    episode: moveEpEpisode,
+                    to_selected_id: moveEpPicked.selected_id,
+                    season_override: seasonVal === '' ? null : Number(seasonVal),
+                    episode_override: episodeVal === '' ? null : Number(episodeVal),
+                }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(data.detail || 'Could not move the episode.');
+
+            showSuccessMessage(data.message || 'Episode moved.');
+            closeMoveEpisode();
+            if (Number(data.tmdb_id) === Number(tmdbId)) {
+                location.reload();
+                return;
+            }
+            const seasonBlock = document.querySelector(`[data-season-block][data-season="${moveEpSeason}"]`);
+            const epBlock = seasonBlock?.querySelector(`[data-episode-block][data-episode="${moveEpEpisode}"]`);
+            epBlock?.remove();
+            if (seasonBlock) {
+                if (typeof _updateSeasonCount === 'function' && _updateSeasonCount(seasonBlock) === 0) {
+                    seasonBlock.remove();
+                    if (typeof _checkContentEmpty === 'function') _checkContentEmpty('season-list', 'content-empty-state-tv');
+                } else if (typeof _refreshSeasonHeight === 'function') {
+                    _refreshSeasonHeight(seasonBlock);
+                }
+            }
+        } catch (e) {
+            showErrorMessage(e.message || 'Could not move the episode.');
+            btn.disabled = false;
+        }
+        btn.textContent = 'Move episode';
+    };
 
     function showSuccessMessage(message) {
         showToast(message, 'success', 'Success');

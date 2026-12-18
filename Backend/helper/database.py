@@ -2568,6 +2568,25 @@ class Database:
             return False
         return await self._edit_media_doc("tv", tmdb_id, db_index, mutate)
 
+    async def remove_tv_episode(self, tmdb_id: int, db_index: int, season_number: int, episode_number: int) -> bool:
+        """Drop an episode from the series without deleting its Telegram files."""
+        async def mutate(tv):
+            seasons = tv.get("seasons", [])
+            for season in seasons:
+                if season.get("season_number") != season_number:
+                    continue
+                episodes = season.get("episodes", [])
+                kept = [ep for ep in episodes if ep.get("episode_number") != episode_number]
+                if len(kept) == len(episodes):
+                    return False
+                if kept:
+                    season["episodes"] = kept
+                else:
+                    tv["seasons"] = [s for s in seasons if s is not season]
+                return True
+            return False
+        return await self._edit_media_doc("tv", tmdb_id, db_index, mutate)
+
     async def delete_tv_season(self, tmdb_id: int, db_index: int, season_number: int) -> bool:
         async def mutate(tv):
             seasons = tv.get("seasons", [])
