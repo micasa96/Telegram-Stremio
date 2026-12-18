@@ -591,6 +591,7 @@
                     <p class="file-sub">{{ quality.size }}{% if quality.parts %} · {{ quality.parts|length }} parts{% endif %}</p>
                 </div>
                 <div class="file-actions">
+                    <button type="button" class="icon-act" data-id="{{ quality.id }}" data-name="{{ quality.name }}" onclick="openMoveEpisode({{ season.season_number }}, {{ episode.episode_number }}, this)" title="Move this file to another series" aria-label="Move file"><i class="fa-solid fa-right-left"></i></button>
                     <button type="button" class="icon-act" data-id="{{ quality.id }}" onclick="showCaption(this.dataset.id, this)" title="Show caption" aria-label="Show caption"><i class="fa-regular fa-comment-dots"></i></button>
                     <button type="button" class="icon-act" data-id="{{ quality.id }}" data-name="{{ quality.name }}" onclick="copyStreamLink(this.dataset.id, this.dataset.name)" title="Copy stream link" aria-label="Copy stream link"><i class="fa-solid fa-link"></i></button>
                     <button type="button" class="icon-act" data-id="{{ quality.id }}" data-q="{{ quality.quality }}" onclick="runSpeedTest(this.dataset.id, 'tv', this.dataset.q)" title="Speed test" aria-label="Speed test"><i class="fa-solid fa-gauge-high"></i></button>
@@ -1225,6 +1226,7 @@
     /* ── Move an episode to another series ───────────────────────────── */
     let moveEpSeason = null;
     let moveEpEpisode = null;
+    let moveEpQualityId = null;
     let moveEpPicked = null;
     let moveEpCandidates = [];
 
@@ -1241,11 +1243,14 @@
         document.getElementById('move-episode-confirm').disabled = true;
     }
 
-    window.openMoveEpisode = function (season, episode) {
+    window.openMoveEpisode = function (season, episode, btn) {
         moveEpSeason = Number(season);
         moveEpEpisode = Number(episode);
-        document.getElementById('move-episode-info').textContent =
-            `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} · moving out of this series`;
+        moveEpQualityId = btn?.dataset?.id ? String(btn.dataset.id) : null;
+        const fileName = btn?.dataset?.name || '';
+        document.getElementById('move-episode-info').textContent = moveEpQualityId
+            ? `Moving this file out of S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')}${fileName ? ' · ' + fileName : ''}`
+            : `S${String(season).padStart(2, '0')}E${String(episode).padStart(2, '0')} · moving the whole episode out of this series`;
         document.getElementById('move-episode-query').value = '';
         document.getElementById('move-episode-season').value = season;
         document.getElementById('move-episode-episode').value = episode;
@@ -1321,7 +1326,7 @@
         if (!moveEpPicked) return;
         const seasonVal = document.getElementById('move-episode-season').value;
         const episodeVal = document.getElementById('move-episode-episode').value;
-        if (!confirm(`Move S${String(moveEpSeason).padStart(2, '0')}E${String(moveEpEpisode).padStart(2, '0')} to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
+        if (!confirm(`${moveEpQualityId ? 'Move this file' : `Move S${String(moveEpSeason).padStart(2, '0')}E${String(moveEpEpisode).padStart(2, '0')}`} to "${moveEpPicked.title}"?\n\nIts Telegram files move with it. Nothing is deleted from Telegram.`)) return;
 
         const btn = document.getElementById('move-episode-confirm');
         btn.disabled = true;
@@ -1338,6 +1343,7 @@
                     to_selected_id: moveEpPicked.selected_id,
                     season_override: seasonVal === '' ? null : Number(seasonVal),
                     episode_override: episodeVal === '' ? null : Number(episodeVal),
+                    quality_id: moveEpQualityId || null,
                 }),
             });
             const data = await res.json().catch(() => ({}));
@@ -1345,7 +1351,7 @@
 
             showSuccessMessage(data.message || 'Episode moved.');
             closeMoveEpisode();
-            if (Number(data.tmdb_id) === Number(tmdbId)) {
+            if (moveEpQualityId || Number(data.tmdb_id) === Number(tmdbId)) {
                 location.reload();
                 return;
             }

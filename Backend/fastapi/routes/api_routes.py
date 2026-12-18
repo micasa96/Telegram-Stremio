@@ -1109,6 +1109,14 @@ async def move_tv_episode_api(payload: dict) -> dict:
     if not qualities:
         raise HTTPException(status_code=400, detail="That episode has no indexed files.")
 
+    #----- Optional: move ONE file (stream) of the episode and leave the rest
+    quality_id = str(payload.get("quality_id") or "").strip() or None
+    if quality_id:
+        selected = [q for q in qualities if str(q.get("id")) == quality_id]
+        if not selected:
+            raise HTTPException(status_code=404, detail="That file is not part of this episode.")
+        qualities = selected
+
     #----- Resolve the destination series (existing doc or a fresh TMDB/IMDb pick)
     base = None
     target_tmdb = payload.get("to_tmdb_id")
@@ -1262,8 +1270,25 @@ async def move_tv_episode_api(payload: dict) -> dict:
             detail += " " + ", ".join(f"{s['quality']}: {s['reason']}" for s in skipped)
         raise HTTPException(status_code=422, detail=detail)
 
-    #----- Only once the destination holds the files, drop the episode from the source
-    await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
+    #----- Only once the destination holds the files, drop them from the source
+    if quality_id:
+        await db.remove_tv_quality_from_episode(
+            from_tmdb_id, from_db_index, from_season, from_episode, quality_id
+        )
+        # If that was the episode's last file, drop the now-empty episode too.
+        src_after = await db.get_document("tv", from_tmdb_id, from_db_index)
+        episode_empty = False
+        for season in (src_after or {}).get("seasons") or []:
+            if int(season.get("season_number") or 0) != from_season:
+                continue
+            for ep in season.get("episodes") or []:
+                if int(ep.get("episode_number") or 0) == from_episode:
+                    episode_empty = not (ep.get("telegram") or [])
+            break
+        if episode_empty:
+            await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
+    else:
+        await db.remove_tv_episode(from_tmdb_id, from_db_index, from_season, from_episode)
 
     #----- A series left with no episodes at all is removed (nothing to delete from
     #----- Telegram: every remaining quality list is already empty).
