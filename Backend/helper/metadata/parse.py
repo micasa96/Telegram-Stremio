@@ -9,6 +9,7 @@ import PTN
 from guessit import guessit as _guessit
 
 from Backend.helper.metadata.common import COMBINED_EPISODE_BASE, COMBINED_SEASON, first
+from Backend.helper.metadata.hints import TITLE_NOISE_WORDS, detect_hints, strip_title_noise
 from Backend.helper.split_files import parse_combined_episodes, parse_split_info, strip_part_suffix
 from Backend.logger import LOGGER
 
@@ -77,10 +78,68 @@ def fix_encoding(text: str) -> str:
     return s
 
 
+#----- Channel / site prefixes in front of the real title:
+#----- "@Webseries Mirzapur ...", "[Telegram@MoviesHub] Jawan ...", "www.1TamilMV.xyz - Leo ..."
+_PREFIX_SEP = r"(?:\s*[-–—_:|~.]+\s*|\s+)"
+_LEADING_PREFIX_RES = (
+    re.compile(rf"^\s*@[A-Za-z0-9_]{{3,}}{_PREFIX_SEP}"),
+    re.compile(rf"^\s*[\[({{][^\])}}]{{0,60}}?(?:@|telegram|t\.me/)[^\])}}]{{0,60}}[\])}}]{_PREFIX_SEP}?", re.I),
+    re.compile(rf"^\s*\[?www\.[\w-]+(?:\.[\w-]+)*\.[a-z]{{2,6}}\]?{_PREFIX_SEP}", re.I),
+)
+
+
+def strip_name_prefixes(name: str) -> str:
+    out = name or ""
+    for _ in range(3):
+        before = out
+        for rx in _LEADING_PREFIX_RES:
+            stripped = rx.sub("", out, count=1)
+            #----- Keep the prefix when nothing title-like would be left behind
+            if stripped != out and re.search(r"[A-Za-z]{2,}", stripped):
+                out = stripped
+        if out == before:
+            break
+    return out
+
+
+#----- TV markers that end a title: S01E01, S01, E01, 1x01, Season/Episode words
+_TV_MARKER_TOKEN_RE = re.compile(r"(?i)^(?:s\d{1,2}(?:e\d{1,4})?|e(?:p)?\d{1,4}|\d{1,2}x\d{2,3}|season|episode|series)$")
+_YEARISH_RE = re.compile(r"^(?:19|20)\d{2}$")
+_TITLE_WORD_RE = re.compile(r"^[A-Za-z][A-Za-z'&]*$")
+_YEAR_SPAN_NOISE = TITLE_NOISE_WORDS | {"us", "uk", "au", "nz", "ca", "in", "complete", "web", "webrip", "hdtv"}
+
+
+#----- "Scam.1992.The.Harshad.Mehta.Story.S01E01": PTN reads title "Scam" + year 1992, but the words
+#----- between that "year" and the SxxExx marker are still title. Fold them back in and drop the year.
+def _merge_year_into_title(name: str, parsed: dict) -> None:
+    title, year = parsed.get("title"), parsed.get("year")
+    if not title or not year or isinstance(year, list):
+        return
+    toks = [t for t in re.split(r"[\s._]+", re.sub(r"\.[A-Za-z0-9]{2,4}$", "", name)) if t and t not in "-–—"]
+    title_toks = [t.lower() for t in re.split(r"[\s._]+", title) if t]
+    n = len(title_toks)
+    if [t.lower() for t in toks[:n]] != title_toks or len(toks) <= n or toks[n] != str(year):
+        return
+    span = []
+    for tok in toks[n + 1:]:
+        if _TV_MARKER_TOKEN_RE.match(tok):
+            break
+        if not _TITLE_WORD_RE.match(tok) or _YEARISH_RE.match(tok):
+            return
+        span.append(tok)
+    else:
+        return
+    if not any(t.lower() not in _YEAR_SPAN_NOISE for t in span):
+        return
+    parsed["title"] = " ".join([title, str(year), *span])
+    parsed["year"] = None
+
+
 def parse_media_name(name: str) -> dict:
     # Repair garbled accents (mojibake / decomposed) before any parsing so
     # Latino filenames like 'Cómo matar a mamá' match TMDB correctly.
     name = fix_encoding(name or "")
+    name = strip_name_prefixes(name)
     try:
         ptn = PTN.parse(name) or {}
     except Exception as e:
@@ -95,10 +154,12 @@ def parse_media_name(name: str) -> dict:
         "quality": ptn.get("resolution"),
         "excess": ptn.get("excess"),
     }
+    g_language = None
 
     if _guessit:
         try:
             g = _guessit(name)
+            g_language = g.get("language")
             parsed["title"] = parsed["title"] or first(g.get("title"))
             parsed["year"] = parsed["year"] or first(g.get("year"))
 
@@ -205,6 +266,16 @@ def parse_media_name(name: str) -> dict:
     except (TypeError, ValueError):
         pass
 
+    if parsed["title"]:
+        parsed["title"] = strip_title_noise(str(parsed["title"]))
+        if parsed["season"] is not None or parsed["episode"] is not None:
+            _merge_year_into_title(name, parsed)
+
+    languages, platforms = detect_hints(name, parsed["title"] or "", ptn.get("language"), g_language)
+    parsed["languages"] = languages
+    parsed["platforms"] = platforms
+    #----- Name with channel/site prefixes removed (used for episode-number detection)
+    parsed["clean_name"] = name
     return parsed
 
 
@@ -217,6 +288,32 @@ def apply_combined_override(payload: dict, combined: dict) -> None:
     payload["quality"] = f"{payload.get('quality') or 'HD'} {label}"
     if not payload.get("episode_backdrop"):
         payload["episode_backdrop"] = payload.get("backdrop") or payload.get("poster") or ""
+
+
+_HEIGHT_LABELS = ((2000, "2160p"), (1300, "1440p"), (1000, "1080p"), (700, "720p"), (560, "576p"), (460, "480p"))
+_WIDTH_LABELS = ((3200, "2160p"), (2200, "1440p"), (1600, "1080p"), (1100, "720p"), (900, "576p"), (800, "480p"))
+
+
+def _positive_int(value) -> int | None:
+    try:
+        n = int(value)
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+def quality_from_dimensions(height=None, width=None) -> str | None:
+    h = _positive_int(height)
+    w = _positive_int(width)
+    if h is None and w is None:
+        return None
+    ranks = [label for _, label in _HEIGHT_LABELS] + ["360p"]
+    best = len(ranks) - 1
+    if h is not None:
+        best = min(best, next((i for i, (lim, _) in enumerate(_HEIGHT_LABELS) if h >= lim), best))
+    if w is not None:
+        best = min(best, next((i for i, (lim, _) in enumerate(_WIDTH_LABELS) if w >= lim), best))
+    return ranks[best]
 
 
 def is_multipart_video(filename: str) -> bool:
@@ -254,6 +351,7 @@ _RELEASE_GROUP_RE = re.compile(r"\[[^\]]{1,40}\]")
 _TITLE_ABS_EP_RE = re.compile(
     r"(?i)^(?P<title>.+?)\s*[-–—]?\s*0*(?P<ep>\d{2,4})\s*$"
 )
+_EP_PREFIX = r"(?:(?:e|ep|episode)\s*)?"
 _YEAR_RE = re.compile(r"(?:^|[\s._\-(])((?:19|20)\d{2})(?:[\s._\-)]|$)")
 
 
@@ -341,17 +439,15 @@ def clean_anime_search_title(title: str, absolute_ep: int | None = None) -> str:
         return t
     t = _RELEASE_GROUP_RE.sub(" ", t)
     t = re.sub(r"[\s._]+", " ", t).strip()
-    if absolute_ep is not None:
-        # Remove trailing " - 1172" / " 1172" / " E1172" matching this absolute
-        t = re.sub(
-            rf"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*{int(absolute_ep)}\s*$",
-            "",
-            t,
-        ).strip()
-    # Generic trailing absolute-looking number (2–4 digits, optional E-prefix)
-    # when no SxxExx
+    if absolute_ep is None:
+        return t or (title or "").strip()
+    t = re.sub(
+        rf"(?i)(?:\s*[-–—]\s*|\s+){_EP_PREFIX}0*{int(absolute_ep)}\s*$",
+        "",
+        t,
+    ).strip()
     if not _SEASON_EP_RE.search(t):
-        t2 = re.sub(r"(?i)\s*[-–—]?\s*(?:e|ep|episode)?\s*0*\d{2,4}\s*$", "", t).strip()
+        t2 = re.sub(rf"(?i)(?:\s*[-–—]\s*|\s+){_EP_PREFIX}0*\d{{2,4}}\s*$", "", t).strip()
         if t2:
             t = t2
     return t or (title or "").strip()
@@ -400,18 +496,12 @@ def analyze_metadata_failure(filename: str) -> str:
     title = parsed.get("title")
     season = parsed.get("season")
     episode = parsed.get("episode")
-    quality = parsed.get("quality")
 
     if not combined and (isinstance(season, list) or isinstance(episode, list)):
         return (
             "The name spans multiple seasons (e.g. S01-S03) that can't be filed as one entry. "
             "Upload one season per file. Combined episode packs within a single season are fine "
             "when named like 'Show S02 E01-E05' or 'Show S02 Combined'."
-        )
-    if not quality:
-        return (
-            "No video quality/resolution was found. Add one to the caption "
-            "(e.g. 480p, 720p, 1080p or 2160p)."
         )
     if not title:
         return "No title could be detected. Rename or caption the file with a clear title."

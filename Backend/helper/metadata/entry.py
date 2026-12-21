@@ -119,10 +119,20 @@ async def metadata(
     media_type: str = None,
     season_override: int = None,
     episode_override: int = None,
+    skip_info: dict = None,
+    **_upstream_kw,
 ) -> dict | None:
+    # Upstream callers pass `skip_info` as the mutable failure-reason dict while
+    # this fork historically used `diag`. Bridge them so both flows stay intact.
+    if diag is None and isinstance(skip_info, dict):
+        diag = skip_info
+
     def _fail(reason: str):
         if diag is not None:
             diag["reason"] = reason
+        if isinstance(skip_info, dict):
+            skip_info.setdefault("code", reason)
+            skip_info.setdefault("reason", reason)
         return None
 
     if is_multipart_video(filename):

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 import unicodedata
 from difflib import SequenceMatcher
 from typing import Any, Dict, Optional
@@ -15,19 +16,15 @@ from Backend.logger import LOGGER
 
 # Match thresholds
 CINEMETA_THRESHOLD = 0.60
-# Lowered from 0.55 -> 0.50 so Spanish/MX titles that already clear the hard
-# 0.50 cut in score_candidate() are no longer discarded by a stricter threshold.
-TMDB_THRESHOLD = 0.50
+TMDB_THRESHOLD = 0.55
 TVDB_THRESHOLD = 0.55
 KITSU_THRESHOLD = 0.55
 STRONG_MATCH = 0.92
 ALT_TITLE_LOOKUPS = 5
-
-# ── Latino / Spanish multilingual matching ────────────────────────────────────
-# Preferred display + search languages for the Latin community. The TMDB client
-# requests es-MX so search results return the Spanish title as the primary
-# `title`, and alternative-title lookups keep es-MX / es-ES / en aliases.
-PREFERRED_LANG_CODES = ("es-MX", "es-ES", "es", "en-US", "en")
+#----- Name similarity at/above this counts as "the same name" (tie groups, exact-name preference)
+EXACT_NAME = 0.92
+#----- "Title (US)" / "Title (2005)" style disambiguation suffixes score slightly below the bare name
+QUALIFIER_WEIGHT = 0.99
 
 # Combined-file constants (Specials season)
 COMBINED_SEASON = 0
@@ -52,20 +49,34 @@ _APOSTROPHE_RE = re.compile(r"['\u2018\u2019`\u00B4]")
 _SYMBOL_STRIP_RE = re.compile(r"[&.\-:]+")
 _HTML_RE = re.compile(r"<[^>]+>")
 
-# Spanish / Latin diacritics + ¿¡ — used to detect an ES-language title so the
-# matcher can give a small boost when query and candidate share the language
-# (e.g. "El Señor de los Anillos" vs the Spanish TMDB title).
-_ES_DIACRITIC_RE = re.compile(r"[\u00E1\u00E9\u00ED\u00F3\u00FA\u00F1\u00FC\u00C1\u00C9\u00CD\u00D3\u00DA\u00D1\u00DC¿¡]")
+
+#----- Cache entries are (timestamp, value). Providers swallow errors and return None/{}/[],
+#----- so "empty" results expire after NEGATIVE_TTL (a timeout or 429 is retried later);
+#----- real results live POSITIVE_TTL (metadata rarely changes; BoundedDict also caps size).
+NEGATIVE_TTL = 600
+POSITIVE_TTL = 24 * 3600
 
 
-def looks_spanish(text: str) -> bool:
-    """Heuristic: True when the string carries Spanish diacritics / marks."""
-    return bool(_ES_DIACRITIC_RE.search(text or ""))
+def _is_empty_result(value) -> bool:
+    return value is None or (isinstance(value, (dict, list, tuple, set, str)) and not value)
+
+
+def _cache_get(store: dict, key):
+    entry = store.get(key)
+    if not isinstance(entry, tuple) or len(entry) != 2:
+        return False, None
+    ts, value = entry
+    ttl = NEGATIVE_TTL if _is_empty_result(value) else POSITIVE_TTL
+    if time.monotonic() - ts >= ttl:
+        store.pop(key, None)
+        return False, None
+    return True, value
 
 
 async def cached_call(store: dict, key, ns: str, producer):
-    if key in store:
-        return store[key]
+    hit, value = _cache_get(store, key)
+    if hit:
+        return value
     flight_key = (ns, key)
     fut = _INFLIGHT.get(flight_key)
     if fut is not None:
@@ -80,11 +91,17 @@ async def cached_call(store: dict, key, ns: str, producer):
             fut.set_exception(e)
             fut.exception()
         raise
-    store[key] = result
+    store[key] = (time.monotonic(), result)
     _INFLIGHT.pop(flight_key, None)
     if not fut.done():
         fut.set_result(result)
     return result
+
+
+#----- Drop TMDB-derived entries (called when the TMDB API key changes)
+def clear_tmdb_caches() -> None:
+    for store in (TMDB_SEARCH_CACHE, TMDB_DETAILS_CACHE, EPISODE_CACHE, ALT_TITLES_CACHE):
+        store.clear()
 
 
 def strip_html(text: str) -> str:
@@ -93,13 +110,17 @@ def strip_html(text: str) -> str:
     return re.sub(r"\s+", " ", _HTML_RE.sub(" ", text)).strip()
 
 
+#----- Latin-only text loses its accents ("Shōgun" -> "Shogun"); other scripts are left alone
+def _fold_accents(text: str) -> str:
+    if not text or not all(ord(c) < 0x250 or unicodedata.combining(c) for c in text):
+        return text
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
 def normalize_title(title: str) -> str:
     if not title:
         return ""
-    # NFC so composed accents (e.g. 'más') compare identically to any
-    # decomposed/accented forms coming from TMDB or the filename.
-    t = unicodedata.normalize("NFC", title)
-    t = t.lower().strip()
+    t = _fold_accents(title).lower().strip()
     t = re.sub(r"^\b(the|a|an)\b\s+", "", t)
     t = re.sub(r"[^\w\s]", " ", t)
     return re.sub(r"\s+", " ", t).strip()
@@ -117,13 +138,7 @@ def fuzzy_ratio(a: str, b: str) -> float:
             if a_tokens and b_tokens
             else 0.0
         )
-        score = max(sort_ratio, set_ratio * coverage)
-        # Language boost: when both sides look Spanish (diacritics / ¿¡) the
-        # fuzzy tokens can still diverge on word order, so nudge the score so a
-        # genuine ES<->ES match clears the threshold instead of being dropped.
-        if looks_spanish(a) and looks_spanish(b) and score >= 0.40:
-            score = min(1.0, score + 0.10)
-        return score
+        return max(sort_ratio, set_ratio * coverage)
     except Exception:
         return SequenceMatcher(None, a, b).ratio()
 
@@ -155,15 +170,21 @@ def score_candidate(
     result_year: int,
     year_reliable: bool = True,
     year_lower_bound: bool = False,
+    weight: float = 1.0,
 ) -> float:
-    score = title_similarity(query_title, result_title)
+    score = title_similarity(query_title, result_title) * weight
     if score < 0.5:
         return score
 
     if query_year and result_year:
         if year_lower_bound:
-            if int(query_year) >= result_year and score >= 0.80:
-                score += 0.15 / (1 + (int(query_year) - result_year) * 0.1)
+            #----- Series: a first-air year within one of the filename year beats same-name shows from other years
+            diff = int(query_year) - result_year
+            if score >= 0.80:
+                if abs(diff) <= 1:
+                    score += 0.25
+                elif diff > 1:
+                    score += 0.15 / (1 + diff * 0.1)
             return score
         diff = abs(int(query_year) - result_year)
         if year_reliable:
@@ -216,6 +237,28 @@ def collect_title_aliases(*groups) -> list:
     return out
 
 
+_QUALIFIER_RE = re.compile(r"\s*\((?:(?:19|20)\d{2}|[A-Za-z]{2,3})\)\s*$")
+
+
+#----- (title, weight) pairs: every alias, plus "Name (US)" / "Name (2005)" without the suffix at QUALIFIER_WEIGHT
+def weighted_titles(primary_title: str, aliases=None) -> list:
+    best: dict = {}
+    for t in collect_title_aliases(primary_title, aliases):
+        for title, weight in ((t, 1.0), (_QUALIFIER_RE.sub("", t), QUALIFIER_WEIGHT)):
+            key = title.lower()
+            if title and weight > best.get(key, (None, 0.0))[1]:
+                best[key] = (title, weight)
+    return list(best.values())
+
+
+#----- Best plain name similarity (no year bonus) against a candidate's title and aliases
+def alias_similarity(query_title: str, primary_title: str, aliases=None) -> float:
+    return max(
+        (title_similarity(query_title, t) * w for t, w in weighted_titles(primary_title, aliases)),
+        default=0.0,
+    )
+
+
 def score_candidate_aliases(
     query_title: str,
     query_year: Optional[int],
@@ -230,15 +273,16 @@ def score_candidate_aliases(
     Used by TVDB / TMDB / Kitsu / Cinemeta so alternate names, translations,
     and abbreviations participate in matching — not only the canonical title.
     """
-    titles = collect_title_aliases(primary_title, aliases)
+    titles = weighted_titles(primary_title, aliases)
     if not titles:
         return 0.0
     best = 0.0
-    for t in titles:
+    for t, weight in titles:
         s = score_candidate(
             query_title, query_year, t, result_year,
             year_reliable=year_reliable,
             year_lower_bound=year_lower_bound,
+            weight=weight,
         )
         if s > best:
             best = s
@@ -327,12 +371,6 @@ def extract_default_id(text: str) -> str | None:
     tmdb_url = re.search(r"/(?:movie|tv)/(\d+)", text)
     if tmdb_url:
         return tmdb_url.group(1)
-    explicit_tmdb = re.search(r"(?i)\btmdb[_ ]?id\s*[:=]\s*(\d{1,10})\b", text)
-    if explicit_tmdb:
-        return explicit_tmdb.group(1)
-    m = re.search(r"\b(tv|mv)(\d{1,10})\b", text, re.IGNORECASE)
-    if m:
-        return m.group(1).lower() + m.group(2)
     return None
 
 
@@ -341,13 +379,8 @@ def split_default_id(default_id) -> tuple:
     if not default_id:
         return None, None, False, False
     value = str(default_id).strip()
-    vl = value.lower()
-    if vl.startswith("tt"):
+    if value.startswith("tt"):
         return value, None, True, False
-    if vl.startswith("tv") and vl[2:].isdigit():
-        return None, int(vl[2:]), False, True
-    if vl.startswith("mv") and vl[2:].isdigit():
-        return None, int(vl[2:]), False, True
     if value.isdigit():
         return None, int(value), False, True
     return None, None, False, False

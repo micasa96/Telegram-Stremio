@@ -1,10 +1,12 @@
+import functools
 import re
 import secrets
 import string
+import sys
 import time
 from asyncio import create_task, gather
 from datetime import datetime, timedelta, timezone
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
 import motor.motor_asyncio
 from bson import ObjectId
@@ -14,6 +16,7 @@ from pymongo import ASCENDING, DESCENDING
 from Backend.config import Telegram
 from Backend.helper.bounded import BoundedDict
 from Backend.helper.encrypt import decode_string, encode_string
+from Backend.helper.low_quality import detect_low_quality
 from Backend.helper.modal import Episode, MovieSchema, QualityDetail, QualityPart, Season, TVShowSchema
 from Backend.helper.settings_manager import SettingsManager
 from Backend.helper.split_files import (
@@ -38,6 +41,59 @@ def convert_objectid_to_str(document: Dict[str, Any]) -> Dict[str, Any]:
 
 
 META_PROJECTION = {"telegram": 0, "seasons": 0}
+_EMPTY_METADATA = {"imdb_id": None, "release_year": None, "rating": None, "genres": [], "cast": []}
+
+
+#----- Iterate a collection without holding a cursor across slow awaits (CursorNotFound on big
+#----- libraries): snapshot matching _ids first, then load docs in small batches
+async def iter_docs_snapshot(collection, query: dict, projection: Optional[dict] = None, batch: int = 100):
+    ids = [d["_id"] for d in await collection.find(query, {"_id": 1}).to_list(None)]
+    for start in range(0, len(ids), batch):
+        docs = await collection.find({"_id": {"$in": ids[start:start + batch]}}, projection).to_list(None)
+        for doc in docs:
+            yield doc
+
+
+def invalidate_webdav_cache() -> None:
+    module = sys.modules.get("Backend.helper.webdav_fs")
+    fs = getattr(module, "fs", None)
+    if fs is None:
+        return
+    try:
+        fs.invalidate()
+    except Exception as e:
+        LOGGER.warning(f"WebDAV cache invalidation failed: {e}")
+
+
+def mark_webdav_cache_stale() -> None:
+    module = sys.modules.get("Backend.helper.webdav_fs")
+    fs = getattr(module, "fs", None)
+    if fs is None:
+        return
+    try:
+        fs.mark_stale()
+    except Exception as e:
+        LOGGER.warning(f"WebDAV cache refresh scheduling failed: {e}")
+
+
+def _marks_webdav_stale(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            mark_webdav_cache_stale()
+    return wrapper
+
+
+def _invalidates_webdav(func):
+    @functools.wraps(func)
+    async def wrapper(*args, **kwargs):
+        try:
+            return await func(*args, **kwargs)
+        finally:
+            invalidate_webdav_cache()
+    return wrapper
 _COUNT_TTL = 60
 _count_cache = BoundedDict(500)
 
@@ -102,6 +158,11 @@ class Database:
                 await tracking["stream_analytics"].create_index([("logged_at", ASCENDING)], expireAfterSeconds=30 * 86400)
             except Exception as e:
                 LOGGER.error(f"Failed creating stream_analytics TTL index: {e}")
+            try:
+                from Backend.helper.skipped_files import ensure_skipped_indexes
+                await ensure_skipped_indexes(tracking)
+            except Exception as e:
+                LOGGER.error(f"Failed creating skipped_files indexes: {e}")
 
         for db_key in list(self.dbs.keys()):
             if db_key.startswith("storage_"):
@@ -247,6 +308,7 @@ class Database:
             result.append(entry)
         return result
 
+    @_invalidates_webdav
     async def reload_extra_databases(self, new_extra_uris: List[str]) -> Dict[str, Any]:
         old_extra = self.db_uris[2:]
         new_extra = [u.strip() for u in (new_extra_uris or []) if u and u.strip()]
@@ -340,11 +402,15 @@ class Database:
         )
 
     async def approve_payment(self, user_id: int) -> Optional[dict]:
-        user = await self.get_user(user_id)
-        if not user or "pending_payment" not in user:
+        #----- Claim the pending payment atomically: a second approver finds nothing and gets None
+        user = await self.dbs["tracking"]["users"].find_one_and_update(
+            {"_id": user_id, "pending_payment": {"$exists": True}},
+            {"$unset": {"pending_payment": ""}},
+        )
+        if not user:
             return None
 
-        duration = user["pending_payment"]["duration"]
+        duration = (user.get("pending_payment") or {}).get("duration") or 0
         
         #----- Calculate new expiry
         current_expiry = user.get("subscription_expiry")
@@ -356,10 +422,7 @@ class Database:
 
         await self.dbs["tracking"]["users"].update_one(
             {"_id": user_id},
-            {
-                "$set": {"subscription_expiry": new_expiry, "subscription_status": "active"},
-                "$unset": {"pending_payment": ""}
-            }
+            {"$set": {"subscription_expiry": new_expiry, "subscription_status": "active"}}
         )
         return await self.get_user(user_id)
 
@@ -705,6 +768,7 @@ class Database:
         return result.modified_count > 0
 
     #----- Stamp visibility onto media documents referenced by the given catalog items
+    @_invalidates_webdav
     async def _apply_visibility_to_docs(self, items: List[dict], visibility: str, allowed_tokens: List[str]) -> None:
         groups: Dict[Tuple[int, str], List[int]] = {}
         for it in items or []:
@@ -740,6 +804,7 @@ class Database:
         return groups
 
     #----- Lock the given titles to a single catalog (source of truth on the docs)
+    @_invalidates_webdav
     async def _apply_exclusivity_to_docs(self, items: List[dict], catalog_id: str, searchable: bool) -> None:
         for (db_index, collection), ids in self._group_items_by_storage(items).items():
             db_key = f"storage_{db_index}"
@@ -755,6 +820,7 @@ class Database:
                 LOGGER.error(f"_apply_exclusivity_to_docs failed for {db_key}.{collection}: {e}")
 
     #----- Unlock the given titles so they return to default/auto/other catalogs
+    @_invalidates_webdav
     async def _clear_exclusivity_from_docs(self, items: List[dict]) -> None:
         for (db_index, collection), ids in self._group_items_by_storage(items).items():
             db_key = f"storage_{db_index}"
@@ -829,6 +895,7 @@ class Database:
             return False
 
     #----- Set a title's own visibility (source of truth for default + custom catalogs)
+    @_invalidates_webdav
     async def set_media_visibility(
         self, tmdb_id: int, db_index: int, media_type: str,
         visibility: str, allowed_tokens: Optional[List[str]] = None,
@@ -1131,6 +1198,7 @@ class Database:
         _count_cache[key] = (time.time(), count)
         return count
 
+    @_invalidates_webdav
     async def _move_document(
         self, collection_name: str, document: dict, old_db_index: int
     ) -> bool:
@@ -1162,6 +1230,7 @@ class Database:
         return "tv" if str(media_type).lower() in ("tv", "series") else "movie"
 
     #----- Load a doc by tmdb_id, apply an async mutator, and save only if it changed
+    @_invalidates_webdav
     async def _edit_media_doc(self, collection_name: str, tmdb_id: int, db_index: int, mutate) -> bool:
         db_key = f"storage_{db_index}"
         doc = await self.dbs[db_key][collection_name].find_one({"tmdb_id": tmdb_id})
@@ -1174,6 +1243,26 @@ class Database:
         return result.modified_count > 0
 
     #----- Locate an existing doc across storage DBs by imdb_id, then tmdb_id, then title+year
+    #----- Real provider ids only: synthetic tg… imdb ids and negative tmdb ids never conflict
+    @staticmethod
+    def _provider_ids_conflict(doc: dict, imdb_id, tmdb_id) -> bool:
+        def real_imdb(v):
+            v = str(v or "").strip().lower()
+            return v if v.startswith("tt") else None
+
+        def real_tmdb(v):
+            try:
+                v = int(v)
+            except (TypeError, ValueError):
+                return None
+            return v if v > 0 else None
+
+        a, b = real_imdb(doc.get("imdb_id")), real_imdb(imdb_id)
+        if a and b and a != b:
+            return True
+        a, b = real_tmdb(doc.get("tmdb_id")), real_tmdb(tmdb_id)
+        return bool(a and b and a != b)
+
     async def _find_existing_media(
         self, collection_name: str, imdb_id, tmdb_id, title, release_year, total_storage_dbs: int, kitsu_id=None
     ) -> Tuple[Optional[dict], Optional[str], Optional[int]]:
@@ -1192,6 +1281,9 @@ class Database:
                     pass
             if not doc and title and release_year:
                 doc = await col.find_one({"title": title, "release_year": release_year})
+                #----- Same name + year but a different real IMDb/TMDb id is another title, not a duplicate
+                if doc and self._provider_ids_conflict(doc, imdb_id, tmdb_id):
+                    doc = None
             if doc:
                 return doc, f"storage_{db_index}", db_index
         return None, None, None
@@ -1242,6 +1334,7 @@ class Database:
         return None
 
     #----- Edited caption: the stored file name follows it (a split file takes part 1's caption)
+    @_marks_webdav_stale
     async def rename_media_part(self, channel: int, msg_id: int, name: str) -> bool:
         legacy_hash = await encode_string({"chat_id": channel, "msg_id": msg_id})
         part_match = {"$elemMatch": {"chat_id": channel, "msg_id": msg_id}}
@@ -1271,6 +1364,7 @@ class Database:
                 return changed
         return False
 
+    @_invalidates_webdav
     async def remove_media_part(self, channel: int, msg_id: int) -> bool:
         try:
             legacy_hash = await encode_string({"chat_id": channel, "msg_id": msg_id})
@@ -1346,8 +1440,29 @@ class Database:
         status: Optional[dict] = None, caption: str = ""
     ) -> Optional[ObjectId]:
 
+        #----- A malformed metadata dict is logged and skipped instead of raising into the caller
+        try:
+            media = await self._build_media_schema(metadata_info, channel, msg_id, size, name, raw_size)
+        except (KeyError, TypeError, ValueError, ValidationError) as e:
+            LOGGER.exception(f"insert_media: invalid metadata for msg {msg_id} in {channel}: {e!r}")
+            return None
+        if isinstance(media, MovieSchema):
+            media_id = await self.update_movie(media, status)
+        else:
+            media_id = await self.update_tv_show(media, status)
+        #----- Uncertain automatic match: flag the doc for review (written before auto-catalog runs)
+        if media_id and metadata_info.get("match_review"):
+            try:
+                from Backend.helper.match_review import flag_after_insert
+                await flag_after_insert(self, metadata_info, media_id)
+            except Exception as e:
+                LOGGER.warning(f"insert_media: could not store review flag for msg {msg_id}: {e}")
+        return media_id
+
+    async def _build_media_schema(self, metadata_info: dict, channel: int, msg_id: int, size: str, name: str, raw_size: int = 0):
         group_key = metadata_info.get("group_key")
         part_number = metadata_info.get("part_number")
+        quality = metadata_info.get("quality") or "HD"
 
         name = self._display_name(name, metadata_info)
 
@@ -1361,7 +1476,7 @@ class Database:
             archive = "zip" if str(group_key).endswith(".zip") else None
             part_id, part_size = await self._build_part_id_and_size([part], archive)
             quality_detail = QualityDetail(
-                quality=metadata_info['quality'],
+                quality=quality,
                 id=part_id,
                 name=name,
                 size=part_size,
@@ -1371,7 +1486,7 @@ class Database:
             )
         else:
             quality_detail = QualityDetail(
-                quality=metadata_info['quality'],
+                quality=quality,
                 id=metadata_info['encoded_string'],
                 name=name,
                 size=size,
@@ -1386,72 +1501,59 @@ class Database:
             except (TypeError, ValueError):
                 return None
 
-        kitsu_id = _as_int(metadata_info.get("kitsu_id"))
-        absolute_episode = _as_int(metadata_info.get("absolute_episode"))
+        #----- "2021", "2021-05-01", 2021 -> 2021; "N/A", "", None -> None
+        def _as_year(val):
+            if isinstance(val, int) and not isinstance(val, bool):
+                return val
+            return _as_int(str(val).strip()[:4]) if val not in (None, "") else None
+
+        def _as_float(val):
+            try:
+                return float(val) if val not in (None, "") else None
+            except (TypeError, ValueError):
+                return None
+
+        common = dict(
+            tmdb_id=metadata_info.get('tmdb_id'),
+            imdb_id=metadata_info.get('imdb_id'),
+            kitsu_id=_as_int(metadata_info.get("kitsu_id")),
+            db_index=self.current_db_index,
+            title=metadata_info['title'],
+            title_english=metadata_info.get('title_english') or None,
+            original_title=metadata_info.get('original_title') or None,
+            genres=metadata_info.get('genres'),
+            description=metadata_info.get('description'),
+            rating=_as_float(metadata_info.get('rate')),
+            release_year=_as_year(metadata_info.get('year')),
+            release_year_end=_as_year(metadata_info.get('year_end')),
+            poster=metadata_info.get('poster'),
+            backdrop=metadata_info.get('backdrop'),
+            logo=metadata_info.get('logo'),
+            cast=metadata_info.get('cast'),
+            runtime=metadata_info.get('runtime'),
+            media_type=metadata_info['media_type'],
+            is_anime=metadata_info.get('is_anime', False),
+            original_language=metadata_info.get('original_language'),
+            origin_country=metadata_info.get('origin_country', []) or [],
+        )
 
         if metadata_info['media_type'] == "movie":
-            media = MovieSchema(
-                tmdb_id=metadata_info['tmdb_id'],
-                imdb_id=metadata_info['imdb_id'],
-                kitsu_id=kitsu_id,
-                db_index=self.current_db_index,
-                title=metadata_info['title'],
-                title_english=metadata_info.get('title_english') or None,
-                original_title=metadata_info.get('original_title') or None,
-                genres=metadata_info['genres'],
-                description=metadata_info['description'],
-                rating=metadata_info['rate'],
-                release_year=metadata_info['year'] if isinstance(metadata_info.get('year'), int) else (int(str(metadata_info.get('year'))[:4]) if metadata_info.get('year') else None),
-                release_year_end=metadata_info.get('year_end') or None,
-                poster=metadata_info['poster'],
-                backdrop=metadata_info['backdrop'],
-                logo=metadata_info['logo'],
-                cast=metadata_info['cast'],
-                runtime=metadata_info['runtime'],
-                media_type=metadata_info['media_type'],
-                is_anime=metadata_info.get('is_anime', False),
-                original_language=metadata_info.get('original_language'),
-                origin_country=metadata_info.get('origin_country', []) or [],
-                telegram=[quality_detail]
-            )
-            return await self.update_movie(media, status)
-        else:
-            tv_show = TVShowSchema(
-                tmdb_id=metadata_info['tmdb_id'],
-                imdb_id=metadata_info['imdb_id'],
-                kitsu_id=kitsu_id,
-                db_index=self.current_db_index,
-                title=metadata_info['title'],
-                title_english=metadata_info.get('title_english') or None,
-                original_title=metadata_info.get('original_title') or None,
-                genres=metadata_info['genres'],
-                description=metadata_info['description'],
-                rating=metadata_info['rate'],
-                release_year=metadata_info['year'] if isinstance(metadata_info.get('year'), int) else (int(str(metadata_info.get('year'))[:4]) if metadata_info.get('year') else None),
-                release_year_end=metadata_info.get('year_end') or None,
-                poster=metadata_info['poster'],
-                backdrop=metadata_info['backdrop'],
-                logo=metadata_info['logo'],
-                cast=metadata_info['cast'],
-                runtime=metadata_info['runtime'],
-                media_type=metadata_info['media_type'],
-                is_anime=metadata_info.get('is_anime', False),
-                original_language=metadata_info.get('original_language'),
-                origin_country=metadata_info.get('origin_country', []) or [],
-                seasons=[Season(
-                    season_number=metadata_info['season_number'],
-                    episodes=[Episode(
-                        episode_number=metadata_info['episode_number'],
-                        title=metadata_info['episode_title'],
-                        episode_backdrop=metadata_info['episode_backdrop'],
-                        overview=metadata_info['episode_overview'],
-                        released=metadata_info['episode_released'],
-                        absolute_episode=absolute_episode,
-                        telegram=[quality_detail]
-                    )]
+            return MovieSchema(**common, telegram=[quality_detail])
+        return TVShowSchema(
+            **common,
+            seasons=[Season(
+                season_number=metadata_info['season_number'],
+                episodes=[Episode(
+                    episode_number=metadata_info['episode_number'],
+                    title=metadata_info.get('episode_title') or f"S{int(metadata_info['season_number']):02d}E{int(metadata_info['episode_number']):02d}",
+                    episode_backdrop=metadata_info.get('episode_backdrop'),
+                    overview=metadata_info.get('episode_overview'),
+                    released=metadata_info.get('episode_released'),
+                    absolute_episode=_as_int(metadata_info.get("absolute_episode")),
+                    telegram=[quality_detail]
                 )]
-            )
-            return await self.update_tv_show(tv_show, status)
+            )]
+        )
 
     @staticmethod
     def _display_name(name: str, info: dict) -> str:
@@ -1807,10 +1909,35 @@ class Database:
         except (TypeError, ValueError):
             return False
 
+    #----- Auto-replace: a better (non CAM/TS) copy arriving drops the CAM/TS copies of the same movie/episode
+    async def _drop_low_quality(self, existing_qualities: List[dict], quality_to_update: dict) -> List[dict]:
+        settings = SettingsManager.current()
+        if not settings.low_quality_auto_replace or detect_low_quality(quality_to_update.get("name") or ""):
+            return existing_qualities
+        try:
+            new_id = quality_to_update.get("id")
+            new_group = quality_to_update.get("group_key")
+            kept, dropped = [], []
+            for q in existing_qualities:
+                is_new = (new_id and q.get("id") == new_id) or (new_group and q.get("group_key") == new_group)
+                if not is_new and detect_low_quality(q.get("name") or ""):
+                    dropped.append(q)
+                else:
+                    kept.append(q)
+            for q in dropped:
+                LOGGER.info(f"Auto-replace: removed low-quality copy '{q.get('name')}' (better copy '{quality_to_update.get('name')}' arrived).")
+                if settings.low_quality_auto_replace_delete_file:
+                    await self._queue_quality_deletion(q)
+            return kept
+        except Exception as e:
+            LOGGER.warning(f"Auto-replace of low-quality copies failed: {e}")
+            return existing_qualities
+
     async def _apply_quality_update(
         self, existing_qualities: List[dict], quality_to_update: dict,
         is_personal: bool = False, status: Optional[dict] = None
     ) -> List[dict]:
+        existing_qualities = await self._drop_low_quality(existing_qualities, quality_to_update)
         target_quality = quality_to_update.get("quality")
         incoming_group_key = quality_to_update.get("group_key")
         replace_mode = SettingsManager.current().replace_mode
@@ -1858,6 +1985,7 @@ class Database:
         existing_qualities.append(quality_to_update)
         return existing_qualities
 
+    @_marks_webdav_stale
     async def update_movie(self, movie_data: MovieSchema, status: Optional[dict] = None) -> Optional[ObjectId]:
         try:
             movie_dict = movie_data.dict()
@@ -1921,6 +2049,7 @@ class Database:
                 LOGGER.error(f"Error moving movie to {current_db_key}: {e}")
                 if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                     return await self._handle_storage_error(self.update_movie, movie_data, total_storage_dbs=total_storage_dbs)
+            existing_movie["db_index"] = existing_db_index
 
         try:
             await self.dbs[existing_db_key]["movie"].replace_one({"_id": movie_id}, existing_movie)
@@ -1930,6 +2059,7 @@ class Database:
             if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                 return await self._handle_storage_error(self.update_movie, movie_data, total_storage_dbs=total_storage_dbs)
 
+    @_marks_webdav_stale
     async def update_tv_show(self, tv_show_data: TVShowSchema, status: Optional[dict] = None) -> Optional[ObjectId]:
         try:
             tv_show_dict = tv_show_data.dict()
@@ -2034,7 +2164,9 @@ class Database:
                 LOGGER.error(f"Error moving TV show to {current_db_key}: {e}")
                 if any(keyword in str(e).lower() for keyword in ["storage", "quota"]):
                     return await self._handle_storage_error(self.update_tv_show, tv_show_data, total_storage_dbs=total_storage_dbs)
-            return tv_id
+            #----- Move failed: keep the new episode by saving where the show already lives
+            LOGGER.warning(f"Could not move TV show {tmdb_id} to {current_db_key}; saving in {existing_db_key}.")
+            existing_tv["db_index"] = existing_db_index
 
         try:
             await self.dbs[existing_db_key]["tv"].replace_one({"_id": tv_id}, existing_tv)
@@ -2150,18 +2282,20 @@ class Database:
             
             results.extend(await _search(active_db))
             
-            if len(results) < page_size:
+            #----- Walk older DBs until this page is filled (skip + page_size, not just page_size)
+            if len(results) < skip + page_size:
                 previous_db_index = self.current_db_index - 1
-                while previous_db_index > 0 and len(results) < page_size:
+                while previous_db_index > 0 and len(results) < skip + page_size:
                     prev_db_key = f"storage_{previous_db_index}"
                     prev_db = self.dbs[prev_db_key]
                     results.extend(await _search(prev_db))
                     dbs_checked.append(previous_db_index)
                     previous_db_index -= 1
 
+            #----- Count every storage DB, not only the ones read for this page (cached 60 s per query)
             total_count = sum(await gather(*(
                 self._count(f"storage_{i}", coll, match)
-                for i in dbs_checked for coll, match, _ in searches
+                for i in range(1, self.current_db_index + 1) for coll, match, _ in searches
             )))
             
             paged_results = results[skip:skip + page_size]
@@ -2357,6 +2491,7 @@ class Database:
                 ordered.append(document)
         return ordered
 
+    @_invalidates_webdav
     async def update_document(
         self, media_type: str, tmdb_id: int, db_index: int, update_data: Dict[str, Any]
     ):
@@ -2430,6 +2565,7 @@ class Database:
         except Exception as e:
             LOGGER.error(f"Failed to queue file for deletion: {e}")
 
+    @_invalidates_webdav
     async def delete_document(self, media_type: str, tmdb_id: int, db_index: int) -> bool:
         db_key = f"storage_{db_index}"
         collection_name = self._collection_for(media_type)
@@ -2478,6 +2614,17 @@ class Database:
 
         return None
 
+    #----- Whether an exact quality id is stored in any storage DB (movie or episode file)
+    async def stream_id_exists(self, stream_id_hash: str) -> bool:
+        for i in range(1, self.current_db_index + 1):
+            db = self.dbs[f"storage_{i}"]
+            if await db["movie"].find_one({"telegram.id": stream_id_hash}, {"_id": 1}):
+                return True
+            if await db["tv"].find_one({"seasons.episodes.telegram.id": stream_id_hash}, {"_id": 1}):
+                return True
+        return False
+
+    @_invalidates_webdav
     async def delete_media_by_stream_id(self, stream_id_hash: str, delete_file: bool = False) -> bool:
         for i in range(1, self.current_db_index + 1):
             db = self.dbs[f"storage_{i}"]
@@ -2803,38 +2950,35 @@ class Database:
         except (TypeError, ValueError):
             return False
 
+    #----- Day/month rollover without lost bytes: each reset only fires while the stored period is older
+    #----- than the current one, so concurrent flushes at midnight cannot wipe each other's $inc
     async def update_token_usage(self, token: str, bytes_delta: int):
-        today_str = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        month_str = datetime.now(timezone.utc).strftime("%Y-%m")
-        
-        token_doc = await self.dbs["tracking"]["api_tokens"].find_one({"token": token})
-        if not token_doc:
-             return
+        now = datetime.now(timezone.utc)
+        today_str = now.strftime("%Y-%m-%d")
+        month_str = now.strftime("%Y-%m")
+        tokens = self.dbs["tracking"]["api_tokens"]
+        inc = {"$inc": {
+            "usage.total_bytes": bytes_delta,
+            "usage.daily.bytes": bytes_delta,
+            "usage.monthly.bytes": bytes_delta,
+        }}
 
-        current_daily = token_doc.get("usage", {}).get("daily", {})
-        if current_daily.get("date") != today_str:
-            await self.dbs["tracking"]["api_tokens"].update_one(
-                {"token": token},
-                {"$set": {"usage.daily": {"date": today_str, "bytes": 0}}}
-            )
-
-        current_monthly = token_doc.get("usage", {}).get("monthly", {})
-        if current_monthly.get("month") != month_str:
-            await self.dbs["tracking"]["api_tokens"].update_one(
-                {"token": token},
-                {"$set": {"usage.monthly": {"month": month_str, "bytes": 0}}}
-            )
-
-        await self.dbs["tracking"]["api_tokens"].update_one(
-            {"token": token},
-            {
-                "$inc": {
-                    "usage.total_bytes": bytes_delta,
-                    "usage.daily.bytes": bytes_delta,
-                    "usage.monthly.bytes": bytes_delta
-                }
-            }
+        #----- Fast path: same day and month as stored
+        result = await tokens.update_one(
+            {"token": token, "usage.daily.date": today_str, "usage.monthly.month": month_str}, inc
         )
+        if result.matched_count:
+            return
+
+        await tokens.update_one(
+            {"token": token, "usage.daily.date": {"$not": {"$gte": today_str}}},
+            {"$set": {"usage.daily": {"date": today_str, "bytes": 0}}},
+        )
+        await tokens.update_one(
+            {"token": token, "usage.monthly.month": {"$not": {"$gte": month_str}}},
+            {"$set": {"usage.monthly": {"month": month_str, "bytes": 0}}},
+        )
+        await tokens.update_one({"token": token}, inc)
 
     async def update_api_token_limits(self, token: str, daily_limit_gb: float, monthly_limit_gb: float) -> bool:
         result = await self.dbs["tracking"]["api_tokens"].update_one(
@@ -2906,7 +3050,7 @@ class Database:
                             "tmdb_id": movie.get("tmdb_id"),
                             "db_index": movie.get("db_index", i),
                             "title": movie.get("title"),
-                            "year": movie.get("year"),
+                            "year": movie.get("release_year") or movie.get("year"),
                             "poster": movie.get("poster"),
                             "quality_id": quality.get("id"),
                             "quality": quality.get("quality"),
@@ -2919,7 +3063,7 @@ class Database:
             tv_cursor = db["tv"].find({"seasons.episodes.telegram.is_dead": True})
             async for tv in tv_cursor:
                 title = tv.get("title")
-                year = tv.get("year")
+                year = tv.get("release_year") or tv.get("year")
                 poster = tv.get("poster")
                 for season in tv.get("seasons", []):
                     s_num = season.get("season_number")
@@ -3129,12 +3273,25 @@ class Database:
                 )
         return merged
 
+    @staticmethod
+    def _metadata_identity_changed(current_doc: dict, metadata: Dict[str, Any]) -> bool:
+        new_imdb = metadata.get("imdb_id")
+        current_imdb = current_doc.get("imdb_id")
+        if new_imdb and current_imdb:
+            return new_imdb != current_imdb
+        new_tmdb = metadata.get("tmdb_id")
+        if new_tmdb in (None, ""):
+            return bool(new_imdb)
+        return str(new_tmdb).strip() != str(current_doc.get("tmdb_id")).strip()
+
+    @_invalidates_webdav
     async def replace_media_metadata(
         self,
         media_type: str,
         tmdb_id: int,
         db_index: int,
-        metadata: Dict[str, Any]
+        metadata: Dict[str, Any],
+        episode_refresher: Optional[Callable[[dict], Awaitable[List[dict]]]] = None,
     ) -> Optional[dict]:
         db_key = f"storage_{db_index}"
         collection_name = self._collection_for(media_type)
@@ -3145,9 +3302,12 @@ class Database:
             return None
 
         source_id = current_doc["_id"]
+        identity_changed = self._metadata_identity_changed(current_doc, metadata)
 
         def _pick(key: str):
             new_value = metadata.get(key)
+            if identity_changed:
+                return _EMPTY_METADATA.get(key, "") if new_value is None else new_value
             if new_value in (None, "", [], {}, 0, 0.0, "0"):
                 return current_doc.get(key)
             return new_value
@@ -3192,14 +3352,36 @@ class Database:
                 "updated_on": datetime.utcnow(),
             })
 
+        if identity_changed:
+            current_doc.update({
+                "title_english": metadata.get("title_english") or current_doc.get("title"),
+                "original_title": metadata.get("original_title") or "",
+            })
+            for field in ("release_year_end", "original_language"):
+                if field in current_doc or field in metadata:
+                    current_doc[field] = metadata.get(field)
+            if "origin_country" in current_doc or "origin_country" in metadata:
+                current_doc["origin_country"] = metadata.get("origin_country") or []
+
         identity_filters = []
         if new_imdb_id:
             identity_filters.append({"imdb_id": new_imdb_id})
         identity_filters.append({"tmdb_id": new_tmdb_id})
 
+        #----- Duplicate with the new identity: same DB first, then the other storage DBs
+        target_collection, target_index = collection, db_index
         existing_other = await collection.find_one({
             "$and": [{"$or": identity_filters}, {"_id": {"$ne": source_id}}]
         })
+        if not existing_other:
+            for other_index in range(1, self.current_db_index + 1):
+                if other_index == db_index or f"storage_{other_index}" not in self.dbs:
+                    continue
+                other_collection = self.dbs[f"storage_{other_index}"][collection_name]
+                existing_other = await other_collection.find_one({"$or": identity_filters})
+                if existing_other:
+                    target_collection, target_index = other_collection, other_index
+                    break
 
         if existing_other:
             if collection_name == "movie":
@@ -3220,11 +3402,22 @@ class Database:
                     existing_other[field] = current_doc[field]
             existing_other["updated_on"] = datetime.utcnow()
 
-            await collection.delete_one({"_id": source_id})
-            await collection.replace_one({"_id": existing_other["_id"]}, existing_other)
+            if collection_name == "tv" and episode_refresher:
+                existing_other["seasons"] = await episode_refresher(existing_other)
 
-            updated_doc = await collection.find_one({"_id": existing_other["_id"]})
-            return convert_objectid_to_str(updated_doc) if updated_doc else None
+            #----- Write the merged target before dropping the source so a failure cannot lose files
+            await target_collection.replace_one({"_id": existing_other["_id"]}, existing_other)
+            await collection.delete_one({"_id": source_id})
+
+            updated_doc = await target_collection.find_one({"_id": existing_other["_id"]})
+            if not updated_doc:
+                return None
+            updated_doc = convert_objectid_to_str(updated_doc)
+            updated_doc["db_index"] = target_index
+            return updated_doc
+
+        if collection_name == "tv" and episode_refresher:
+            current_doc["seasons"] = await episode_refresher(current_doc)
         await collection.replace_one({"_id": source_id}, current_doc)
 
         updated_doc = await collection.find_one({"_id": source_id})

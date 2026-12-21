@@ -59,6 +59,13 @@ def _fuzzy(a: str, b: str) -> float:
         return 0.0
 
 
+#----- Abbreviations / slugs are loose alternate names (Kitsu lists "Demon Slayer" as an abbreviation of
+#----- "Onigiri"), so they score a little below a real title. "Title: Subtitle" also matches its main part.
+_SUBTITLE_WEIGHT = 0.98
+_ABBREVIATION_WEIGHT = 0.95
+_SUBTITLE_SPLIT_RE = re.compile(r"\s*(?::|\s[-–—]\s)\s*")
+
+
 def _title_score(query: str, attrs: dict) -> float:
     """Score against every Kitsu title variant + abbreviations (alias-aware)."""
     from Backend.helper.metadata.common import score_candidate_aliases
@@ -70,19 +77,26 @@ def _title_score(query: str, attrs: dict) -> float:
         or titles.get("ja_jp")
         or ""
     )
-    aliases = []
-    aliases.extend(titles.values() if isinstance(titles, dict) else [])
-    aliases.extend(attrs.get("abbreviatedTitles") or [])
+    names = list(titles.values()) if isinstance(titles, dict) else []
+    kw = {"year_reliable": False, "year_lower_bound": True}
+    score = score_candidate_aliases(query, None, primary, 0, aliases=names, **kw)
+
+    heads = []
+    for name in [primary, *names]:
+        head = _SUBTITLE_SPLIT_RE.split(str(name or ""), maxsplit=1)[0].strip()
+        if head and head.lower() != str(name).strip().lower():
+            heads.append(head)
+    if heads:
+        score = max(score, _SUBTITLE_WEIGHT * score_candidate_aliases(query, None, heads[0], 0, aliases=heads, **kw))
+
+    loose = list(attrs.get("abbreviatedTitles") or [])
     # slug as last-resort alias (e.g. one-piece -> one piece)
     slug = attrs.get("slug")
     if slug:
-        aliases.append(str(slug).replace("-", " "))
-    return score_candidate_aliases(
-        query, None, primary, 0,
-        aliases=aliases,
-        year_reliable=False,
-        year_lower_bound=True,
-    )
+        loose.append(str(slug).replace("-", " "))
+    if loose:
+        score = max(score, _ABBREVIATION_WEIGHT * score_candidate_aliases(query, None, loose[0], 0, aliases=loose, **kw))
+    return score
 
 
 def _season_queries(title: str, season: Optional[int]) -> List[str]:
@@ -481,7 +495,8 @@ async def _resolve_episode_meta(
       1) ani.zip (English)
       2) TVDB (English, cached)
       3) TMDB (English, cached)
-      4) ani.zip any language / generic fallback
+      4) Cinemeta (keyless IMDb per-episode data)
+      5) ani.zip any language / generic fallback
     """
     # 1) ani.zip English
     az = _anizip_episode_fields(anizip_ep or {})
@@ -544,7 +559,32 @@ async def _resolve_episode_meta(
             need_title = _needs_english(title)
             need_overview = _needs_english(overview)
 
-    # 4) Last resort: ani.zip any language (ja etc.)
+    # 4) Cinemeta (keyless IMDb per-episode data) for still-missing fields.
+    #    This is what makes season-specific episode titles/thumbnails work even
+    #    when neither a TVDB nor a TMDB api key is configured.
+    if (
+        (need_title or need_overview or need_backdrop)
+        and payload.get("imdb_id")
+        and int(season_number or 0) > 0
+    ):
+        try:
+            from Backend.helper.metadata.providers import cinemeta as cinemeta_mod
+            cine = await cinemeta_mod.cached_season(
+                payload["imdb_id"], season_number, episode_number
+            )
+            if cine:
+                title = _merge_field(title, cine.get("title") or "")
+                overview = _merge_field(overview, cine.get("plot") or "")
+                if need_backdrop and cine.get("image"):
+                    backdrop = cine["image"]
+                    need_backdrop = False
+                released = released or cine.get("released") or ""
+                need_title = _needs_english(title)
+                need_overview = _needs_english(overview)
+        except Exception as e:
+            LOGGER.debug(f"[KITSU] Cinemeta episode fields failed: {e}")
+
+    # 5) Last resort: ani.zip any language (ja etc.)
     if need_title:
         title = _pick_english_text((anizip_ep or {}).get("title"), allow_fallback=True) or title
     if need_overview:
@@ -729,10 +769,38 @@ def _find_anizip_episode(episodes: dict, season, episode, absolute: bool) -> dic
     When absolute=True, prefer entries that carry absoluteEpisodeNumber so we
     get the rich TVDB-style seasonNumber/episodeNumber instead of the sparse
     AniDB-only keys that often collide with the same numeric string.
+
+    Season-aware lookups (season given, not absolute) only accept entries whose
+    seasonNumber matches the requested season. Without this check a direct
+    AniDB-style key hit would happily leak ANOTHER season's episode data —
+    e.g. "Attack on Titan S02E01" resolving to overall episode key "1", i.e.
+    season 1's title/overview/thumbnail, which made every season display the
+    same metadata and thumbnails.
     """
     if not episodes:
         return {}
     ep_num = int(episode)
+
+    def _entry_season(entry) -> Optional[int]:
+        raw = entry.get("seasonNumber", entry.get("season"))
+        try:
+            return int(raw) if raw is not None else None
+        except (TypeError, ValueError):
+            return None
+
+    season_i = None
+    if season is not None and not absolute:
+        try:
+            season_i = int(season)
+        except (TypeError, ValueError):
+            season_i = None
+
+    def _season_ok(entry) -> bool:
+        # Absolute/orphan lookups, or entries without season info: best effort.
+        if season_i is None:
+            return True
+        entry_season = _entry_season(entry)
+        return entry_season is None or entry_season == season_i
 
     # When looking up by absolute number, prefer the entry that actually
     # carries absoluteEpisodeNumber (these are the ones with season/episode).
@@ -745,13 +813,17 @@ def _find_anizip_episode(episodes: dict, season, episode, absolute: bool) -> dic
                 continue
 
     # 1) Direct key match (AniDB-style sequential / absolute key)
-    if str(ep_num) in episodes:
-        return episodes[str(ep_num)] or {}
+    direct = episodes.get(str(ep_num))
+    if direct is not None and _season_ok(direct):
+        return direct or {}
 
     # 2) Match absoluteEpisodeNumber (also useful when not in absolute mode)
     for candidate in episodes.values():
         try:
-            if int(candidate.get("absoluteEpisodeNumber") or -1) == ep_num:
+            if (
+                int(candidate.get("absoluteEpisodeNumber") or -1) == ep_num
+                and _season_ok(candidate)
+            ):
                 return candidate
         except (TypeError, ValueError):
             continue

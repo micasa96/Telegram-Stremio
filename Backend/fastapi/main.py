@@ -1,4 +1,7 @@
 import asyncio
+import html
+import json
+import re
 
 from fastapi import Depends, FastAPI, Form, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,10 +17,18 @@ from Backend.fastapi.routes.api_routes import (
     add_subscription_plan_api,
     apply_media_rescan_api,
     assign_plan_api,
+    cancel_language_fix_api,
+    cancel_wrong_match_scan_api,
+    clear_media_review_api,
+    language_fix_status_api,
+    start_language_fix_api,
+    start_wrong_match_scan_api,
+    wrong_match_scan_status_api,
     auto_catalog_sync_status_api,
     auto_sync_custom_catalogs_api,
     cancel_dbcheck_api,
     cancel_duplicate_check_api,
+    cancel_low_quality_check_api,
     cancel_scan_api,
     abort_scan_api,
     clear_cache_api,
@@ -31,6 +42,7 @@ from Backend.fastapi.routes.api_routes import (
     backfill_subscriber_names_api,
     dbcheck_status_api,
     duplicate_check_status_api,
+    low_quality_check_status_api,
     delete_custom_catalog_api,
     delete_media_api,
     delete_movie_quality_api,
@@ -92,6 +104,7 @@ from Backend.fastapi.routes.api_routes import (
     resolve_manual_metadata_api,
     purge_dead_links_api,
     purge_duplicates_api,
+    purge_low_quality_api,
     remove_custom_catalog_item_api,
     resolve_telegram_api,
     resolve_subtitle_api,
@@ -111,6 +124,7 @@ from Backend.fastapi.routes.api_routes import (
     speed_test_stream_api,
     start_dbcheck_api,
     start_duplicate_check_api,
+    start_low_quality_check_api,
     start_scan_api,
     update_auto_catalog_settings_api,
     update_custom_catalog_api,
@@ -120,6 +134,12 @@ from Backend.fastapi.routes.api_routes import (
     update_subscription_plan_api,
     update_token_cf_api,
     update_token_limits_api,
+    list_skipped_api,
+    delete_skipped_api,
+    bulk_delete_skipped_api,
+    clear_skipped_api,
+    retry_skipped_api,
+    fix_skipped_api,
 )
 from Backend.fastapi.routes.stream_routes import decay_client_failures
 from Backend.fastapi.routes.stream_routes import router as stream_router
@@ -148,9 +168,11 @@ from Backend.fastapi.routes.template_routes import (
     media_coverage_refresh_api,
     settings_page,
     set_theme,
+    skipped_files_page,
     tools_page,
 )
 from Backend.fastapi.security.credentials import require_auth
+from Backend.helper.stream_sig import sign_stream
 from Backend.pyrofork.bot import work_loads_summary
 
 templates = Jinja2Templates(directory="Backend/fastapi/templates")
@@ -165,7 +187,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -300,10 +322,13 @@ async def pwa_manifest(request: Request):
 async def pwa_icon(request: Request):
     theme = get_theme(theme_key(request))
     primary = theme["colors"]["primary"]
+    on = theme["colors"]["on_primary"]
     svg = (
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">'
         f'<rect width="512" height="512" rx="96" fill="{primary}"/>'
-        f'<path d="M200 152l176 104-176 104z" fill="{theme["colors"]["on_primary"]}"/>'
+        f'<g transform="translate(0 0) scale(4.2667)" fill="{on}">'
+        f'<rect x="9" y="38" width="102" height="44" rx="14" fill="none" stroke="{on}" stroke-opacity=".4" stroke-width="4"/><rect x="17" y="53" width="24" height="14" rx="7"/><circle cx="51" cy="60" r="6.5"/><circle cx="66" cy="60" r="6.5"/><circle cx="81" cy="60" r="6.5"/><path d="M93 50L104 60L93 70Z" stroke="{on}" stroke-width="6" stroke-linejoin="round"/>'
+        f'</g>'
         f'</svg>'
     )
     return Response(
@@ -329,8 +354,14 @@ async def service_worker():
 async def public_status():
     return {"status": "ok", "version": __version__}
 
+_OPEN_ID_RE = re.compile(r"[A-Za-z0-9:._-]{1,100}")
+
+
 @app.get("/open/{app_name}/{media_type}/{content_id}", response_class=HTMLResponse)
 async def open_in_app(app_name: str, media_type: str, content_id: str):
+    #----- Only plain addon ids (tt123, tmdb:movie:1, kitsu:1, tg123); anything else is rejected
+    if not _OPEN_ID_RE.fullmatch(content_id or ""):
+        raise HTTPException(status_code=400, detail="Invalid content id")
     stremio_type = "series" if media_type in ("series", "tv") else "movie"
     web = f"https://web.stremio.com/#/detail/{stremio_type}/{content_id}/{content_id}"
     schemes = {
@@ -339,17 +370,17 @@ async def open_in_app(app_name: str, media_type: str, content_id: str):
     }
     scheme = schemes.get(app_name, schemes["stremio"])
     label = "Nuvio" if app_name == "nuvio" else "Stremio"
-    html = f"""<!doctype html><html><head><meta charset="utf-8">
+    page = f"""<!doctype html><html><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Opening {label}…</title>
 <style>body{{font-family:system-ui,-apple-system,sans-serif;background:#0f172a;color:#f8fafc;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0;text-align:center}}a{{color:#60a5fa}}.b{{display:inline-block;margin-top:16px;padding:12px 22px;background:#3b82f6;color:#fff;border-radius:12px;text-decoration:none;font-weight:700}}</style>
 </head><body><div><h2>Opening in {label}…</h2>
 <p>If nothing happens, use the buttons below.</p>
-<a class="b" href="{scheme}">Open {label}</a><br>
-<a class="b" style="background:#334155" href="{web}">Open Stremio Web</a></div>
-<script>setTimeout(function(){{window.location.href="{scheme}";}},200);</script>
+<a class="b" href="{html.escape(scheme)}">Open {label}</a><br>
+<a class="b" style="background:#334155" href="{html.escape(web)}">Open Stremio Web</a></div>
+<script>setTimeout(function(){{window.location.href={json.dumps(scheme)};}},200);</script>
 </body></html>"""
-    return HTMLResponse(html)
+    return HTMLResponse(page)
 
 
 #----- Protected routes (authentication required)
@@ -365,8 +396,8 @@ async def admin_dashboard(request: Request, _: bool = Depends(require_auth)):
     return await admin_dashboard_page(request, _)
 
 @app.get("/media/manage", response_class=HTMLResponse)
-async def media_management(request: Request, media_type: str = "movie", custom: bool = False, _: bool = Depends(require_auth)):
-    return await media_management_page(request, media_type, custom, _)
+async def media_management(request: Request, media_type: str = "movie", custom: bool = False, review: bool = False, _: bool = Depends(require_auth)):
+    return await media_management_page(request, media_type, custom, _, review=review)
 
 @app.get("/catalogs", response_class=HTMLResponse)
 async def custom_catalogs(request: Request, _: bool = Depends(require_auth)):
@@ -392,9 +423,10 @@ async def list_media(
     page_size: int = Query(24, ge=1, le=100),
     search: str = Query("", max_length=100),
     custom: bool = Query(False),
+    review: bool = Query(False),
     _: bool = Depends(require_auth)
 ):
-    return await list_media_api(media_type, page, page_size, search, custom)
+    return await list_media_api(media_type, page, page_size, search, custom, review)
 
 @app.delete("/api/media/delete")
 async def delete_media(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
@@ -458,6 +490,11 @@ async def admin_system_stats(_: bool = Depends(require_auth)):
 @app.post("/api/admin/clear-cache")
 async def clear_cache(_: bool = Depends(require_auth)):
     return await clear_cache_api()
+
+#----- Sign a /dl link for the admin "copy stream link" button
+@app.get("/api/admin/stream-sig")
+async def admin_stream_sig(token: str = Query(..., max_length=200), id: str = Query(..., max_length=4000), _: bool = Depends(require_auth)):
+    return {"sig": sign_stream(token, id)}
 
 @app.get("/api/admin/dead-links")
 async def get_dead_links(_: bool = Depends(require_auth)):
@@ -632,6 +669,11 @@ async def apply_media_rescan(
 @app.post("/api/media/tag")
 async def tag_media(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
     return await tag_media_api(tmdb_id, db_index, media_type)
+
+#----- "Match is correct" on a title flagged for review
+@app.post("/api/media/review/clear")
+async def clear_media_review(tmdb_id: int, db_index: int, media_type: str, _: bool = Depends(require_auth)):
+    return await clear_media_review_api(tmdb_id, db_index, media_type)
 
 
 #----- Manual add (custom movie/tv/season/episode/stream)
@@ -1003,11 +1045,87 @@ async def tools_duplicates_purge(payload: dict | None = None, _: bool = Depends(
     return await purge_duplicates_api(payload)
 
 
+@app.post("/api/admin/tools/low-quality/start")
+async def tools_low_quality_start(_: bool = Depends(require_auth)):
+    return await start_low_quality_check_api()
+
+@app.post("/api/admin/tools/low-quality/cancel")
+async def tools_low_quality_cancel(_: bool = Depends(require_auth)):
+    return await cancel_low_quality_check_api()
+
+@app.get("/api/admin/tools/low-quality/status")
+async def tools_low_quality_status(_: bool = Depends(require_auth)):
+    return await low_quality_check_status_api()
+
+@app.post("/api/admin/tools/low-quality/purge")
+async def tools_low_quality_purge(payload: dict | None = None, _: bool = Depends(require_auth)):
+    return await purge_low_quality_api(payload)
+
+#----- Wrong-match scan and language data fix (flags / refreshes stored metadata)
+@app.post("/api/admin/tools/wrong-matches/start")
+async def tools_wrong_matches_start(_: bool = Depends(require_auth)):
+    return await start_wrong_match_scan_api()
+
+@app.post("/api/admin/tools/wrong-matches/cancel")
+async def tools_wrong_matches_cancel(_: bool = Depends(require_auth)):
+    return await cancel_wrong_match_scan_api()
+
+@app.get("/api/admin/tools/wrong-matches/status")
+async def tools_wrong_matches_status(_: bool = Depends(require_auth)):
+    return await wrong_match_scan_status_api()
+
+@app.post("/api/admin/tools/fix-language/start")
+async def tools_fix_language_start(_: bool = Depends(require_auth)):
+    return await start_language_fix_api()
+
+@app.post("/api/admin/tools/fix-language/cancel")
+async def tools_fix_language_cancel(_: bool = Depends(require_auth)):
+    return await cancel_language_fix_api()
+
+@app.get("/api/admin/tools/fix-language/status")
+async def tools_fix_language_status(_: bool = Depends(require_auth)):
+    return await language_fix_status_api()
+
+#----- Skipped files (not indexed: no match, CAM/TS, bad name...)
+@app.get("/admin/skipped", response_class=HTMLResponse)
+async def admin_skipped(request: Request, _: bool = Depends(require_auth)):
+    return await skipped_files_page(request, _)
+
+@app.get("/api/admin/skipped")
+async def skipped_list(
+    page: int = Query(1, ge=1, le=100000),
+    per_page: int = Query(50, ge=1, le=100),
+    reason: str = Query("", max_length=40),
+    q: str = Query("", max_length=200),
+    _: bool = Depends(require_auth),
+):
+    return await list_skipped_api(page=page, per_page=per_page, reason=reason, q=q)
+
+@app.post("/api/admin/skipped/bulk-delete")
+async def skipped_bulk_delete(payload: dict | None = None, _: bool = Depends(require_auth)):
+    return await bulk_delete_skipped_api(payload)
+
+@app.delete("/api/admin/skipped")
+async def skipped_clear(_: bool = Depends(require_auth)):
+    return await clear_skipped_api()
+
+@app.delete("/api/admin/skipped/{entry_id}")
+async def skipped_delete(entry_id: str, _: bool = Depends(require_auth)):
+    return await delete_skipped_api(entry_id)
+
+@app.post("/api/admin/skipped/{entry_id}/retry")
+async def skipped_retry(entry_id: str, _: bool = Depends(require_auth)):
+    return await retry_skipped_api(entry_id)
+
+@app.post("/api/admin/skipped/{entry_id}/fix")
+async def skipped_fix(entry_id: str, payload: dict | None = None, _: bool = Depends(require_auth)):
+    return await fix_skipped_api(entry_id, payload)
+
 @app.exception_handler(401)
 async def auth_exception_handler(request: Request, exc):
     # API / stream / WebDAV clients must receive a real 401, not an HTML login redirect.
     path = request.url.path or ""
-    if path.startswith(("/webdav", "/dl/", "/sub/", "/stremio/", "/api/", "/thumb/")):
+    if path.startswith(("/webdav", "/dl/", "/sub/", "/stremio/", "/api/", "/thumb/", "/stream/")):
         from fastapi.responses import JSONResponse
         detail = getattr(exc, "detail", "Unauthorized")
         headers = {}
