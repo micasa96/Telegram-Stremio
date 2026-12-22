@@ -1442,7 +1442,7 @@ class Database:
 
         #----- A malformed metadata dict is logged and skipped instead of raising into the caller
         try:
-            media = await self._build_media_schema(metadata_info, channel, msg_id, size, name, raw_size)
+            media = await self._build_media_schema(metadata_info, channel, msg_id, size, name, raw_size, caption=caption)
         except (KeyError, TypeError, ValueError, ValidationError) as e:
             LOGGER.exception(f"insert_media: invalid metadata for msg {msg_id} in {channel}: {e!r}")
             return None
@@ -1459,7 +1459,7 @@ class Database:
                 LOGGER.warning(f"insert_media: could not store review flag for msg {msg_id}: {e}")
         return media_id
 
-    async def _build_media_schema(self, metadata_info: dict, channel: int, msg_id: int, size: str, name: str, raw_size: int = 0):
+    async def _build_media_schema(self, metadata_info: dict, channel: int, msg_id: int, size: str, name: str, raw_size: int = 0, caption: str = ""):
         group_key = metadata_info.get("group_key")
         part_number = metadata_info.get("part_number")
         quality = metadata_info.get("quality") or "HD"
